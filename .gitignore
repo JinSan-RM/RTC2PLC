@@ -8,3 +8,4 @@ env*
 /AIO_system/env*
 *.json
 /AIO_system/log
+/.worktrees/
