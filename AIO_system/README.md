@@ -1,5 +1,34 @@
 # AIO System
 
+## FX17e native runtime
+
+The FX17e path in this application is pinned to **SpecSensor 2020.519
+(Windows 64-bit)**. The expected installation directory is:
+
+```text
+C:\Program Files (x86)\Specim\SDKs\SpecSensor\2020_519
+```
+
+The application validates these files before importing the camera module:
+
+```text
+bin\x64\SpecSensor.dll   (file version 2020-519)
+bin\x64\grab016.dll      (file version 2020-519)
+bin\x64\PFCameraLib.dll
+profiles\FX17e.ssp
+```
+
+If the legacy installer is unavailable, request it through
+[Specim Support](https://www.specim.com/support/) or the
+[Specim Community](https://specim.my.site.com/community/s/) using this text:
+
+> SpecSensor 2020.519 for FX17e, Windows 64-bit, including FX17e/grab016
+> and Specim Qt5 Runtime 1.2.
+
+`Lumo Sensor SDK 2023.726` is not a compatible automatic fallback for this
+application. Do not combine DLL directories from different Specim SDK versions
+in one process.
+
 <p align="center">
   <img src="src/ui/logo/logo_withwe.png" alt="WITHWE Logo" width="520" />
 </p>

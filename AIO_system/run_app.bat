@@ -1,2 +1,5 @@
-call C:\Users\yhjog\JinSan-RM\RTC2PLC\env\Scripts\activate
-python C:\Users\yhjog\JinSan-RM\RTC2PLC\AIO_system\app.py
+@echo off
+setlocal
+set "APP_ROOT=%~dp0"
+"%APP_ROOT%env\Scripts\python.exe" "%APP_ROOT%app.py"
+endlocal
