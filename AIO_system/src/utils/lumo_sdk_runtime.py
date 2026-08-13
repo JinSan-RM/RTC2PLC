@@ -139,6 +139,7 @@ def configure_lumo_sdk_runtime(
     os.environ["LUMO_SDK_BIN"] = str(runtime.bin_dir)
     os.environ["LUMO_NATIVE_DLL"] = str(runtime.native_dll)
     os.environ["LUMO_SETUP_FILE"] = str(runtime.profile)
+    os.environ["LUMO_SETUP_FILE_PATH"] = str(runtime.profile)
 
     existing = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part]
     retained = [

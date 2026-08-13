@@ -84,6 +84,9 @@ class LumoSdkRuntimeTests(unittest.TestCase):
                 self.assertEqual(
                     os.environ["LUMO_SETUP_FILE"], str(runtime.profile)
                 )
+                self.assertEqual(
+                    os.environ["LUMO_SETUP_FILE_PATH"], str(runtime.profile)
+                )
                 path_entries = os.environ["PATH"].split(os.pathsep)
                 self.assertEqual(path_entries[0], str(runtime.bin_dir))
                 self.assertNotIn(str(other_bin), path_entries)

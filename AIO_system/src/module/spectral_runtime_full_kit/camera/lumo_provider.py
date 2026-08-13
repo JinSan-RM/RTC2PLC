@@ -704,6 +704,11 @@ class NativeLumoFrameSource(FrameSource):
                 context="lumo_start",
             )
             LOGGER.info("Native open step6: native open/start completed")
+            self._settings = self._resolve_runtime_settings(
+                self._module,
+                self._handle,
+                settings,
+            )
         except NativeLumoProviderError:
             self._needs_runtime_reset = True
             self.close()
