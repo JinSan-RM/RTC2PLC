@@ -34,6 +34,9 @@ def build_payload(*, classes=(0, 1)):
             "config": {
                 "edge_bands_low": 0,
                 "edge_bands_high": 0,
+                "valid_band_first": None,
+                "valid_band_last": None,
+                "band_contract_mode": "edge_trim",
                 "use_savgol": False,
                 "savgol_window_length": 11,
                 "savgol_polyorder": 2,
@@ -65,6 +68,7 @@ class ClassicalModelLoadingTests(unittest.TestCase):
 
         self.assertEqual(model.class_names, ["left", "right"])
         self.assertEqual(model.training_input_kind, "raw")
+        self.assertEqual(model.preprocessor.config.band_contract_mode, "edge_trim")
         self.assertEqual(predicted.shape, (2,))
         self.assertEqual(probabilities.shape, (2, 2))
         np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)

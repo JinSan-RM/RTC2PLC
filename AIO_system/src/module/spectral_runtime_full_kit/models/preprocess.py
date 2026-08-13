@@ -11,6 +11,9 @@ from sklearn.feature_selection import f_classif
 class FeatureConfig:
     edge_bands_low: int = 0
     edge_bands_high: int = 0
+    valid_band_first: int | None = None
+    valid_band_last: int | None = None
+    band_contract_mode: str = "edge_trim"
     use_savgol: bool = True
     savgol_window_length: int = 11
     savgol_polyorder: int = 2
@@ -120,6 +123,9 @@ class SpectrumPreprocessor:
 
     def _apply_base_transforms(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         n_bands = X.shape[1]
+        contract_mode = str(self.config.band_contract_mode or "edge_trim").strip().lower()
+        if contract_mode != "edge_trim":
+            raise ValueError(f"Unsupported band contract mode: {contract_mode}")
         low = max(0, int(self.config.edge_bands_low))
         high = max(0, int(self.config.edge_bands_high))
         if low + high >= n_bands:
