@@ -194,9 +194,19 @@ def _first_ipv4_from_text(*values: Any) -> str | None:
     return None
 
 # DLL 경로 탐색 / 로딩
+def _explicit_runtime_paths() -> list[Path]:
+    paths: list[Path] = []
+    for key in ("LUMO_NATIVE_DLL", "LUMO_SDK_BIN", "LUMO_SDK_ROOT"):
+        value = str(os.environ.get(key) or "").strip().strip('"')
+        if value:
+            paths.append(Path(value))
+    return paths
+
+
 def _candidate_library_paths() -> list[str]:
     paths: list[str] = []
     known_dlls = ("SpecSensor.dll", "specim_lumo_native.dll", "lumo_native.dll")
+    explicit_paths = _explicit_runtime_paths()
 
     def _normalize_env_candidate(value: str) -> str:
         text = value.strip().strip('"')
@@ -209,7 +219,12 @@ def _candidate_library_paths() -> list[str]:
             return f"{drive}:\\{tail}"
         return text
 
-    for item in [os.environ.get(key) for key in _SDK_ENV_KEYS]:
+    env_items = (
+        [str(path) for path in explicit_paths]
+        if explicit_paths
+        else [os.environ.get(key) for key in _SDK_ENV_KEYS]
+    )
+    for item in env_items:
         if not item:
             continue
         for value in str(item).split(os.pathsep):
@@ -227,36 +242,37 @@ def _candidate_library_paths() -> list[str]:
                         for dll_name in known_dlls:
                             paths.append(str(candidate / bin_name / dll_name))
 
-    roots: list[Path] = []
-    for root in _SPECIM_ROOTS:
-        base = Path(root)
-        roots.append(base)
-        if base.exists():
-            for child in base.iterdir():
-                if child.is_dir():
-                    roots.append(child)
+    if not explicit_paths:
+        roots: list[Path] = []
+        for root in _SPECIM_ROOTS:
+            base = Path(root)
+            roots.append(base)
+            if base.exists():
+                for child in base.iterdir():
+                    if child.is_dir():
+                        roots.append(child)
 
-    for root in roots:
-        if not root.exists():
-            continue
-        for bin_name in _SPECIM_BIN_CANDIDATES:
-            for dll_name in known_dlls:
-                candidate = root / bin_name / dll_name
-                if candidate.exists():
-                    paths.append(str(candidate))
+        for root in roots:
+            if not root.exists():
+                continue
+            for bin_name in _SPECIM_BIN_CANDIDATES:
+                for dll_name in known_dlls:
+                    candidate = root / bin_name / dll_name
+                    if candidate.exists():
+                        paths.append(str(candidate))
 
-    paths.extend(
-        [
-            str(path)
-            for path in [
-                Path.cwd() / "bin" / "lumo_native.dll",
-                Path.cwd() / "bin" / "specim_lumo_native.dll",
-                Path.cwd() / "lib" / "lumo_native.dll",
-                Path.cwd() / "lib" / "specim_lumo_native.dll",
-                Path.cwd() / "SpecSensor.dll",
+        paths.extend(
+            [
+                str(path)
+                for path in [
+                    Path.cwd() / "bin" / "lumo_native.dll",
+                    Path.cwd() / "bin" / "specim_lumo_native.dll",
+                    Path.cwd() / "lib" / "lumo_native.dll",
+                    Path.cwd() / "lib" / "specim_lumo_native.dll",
+                    Path.cwd() / "SpecSensor.dll",
+                ]
             ]
-        ]
-    )
+        )
 
     dedup: list[str] = []
     for path in paths:
@@ -396,17 +412,18 @@ def _prepare_runtime_search_paths() -> None:
         if _RUNTIME_PATHS_PREPARED:
             return
 
-        paths: list[str] = [
-            os.environ.get("LUMO_SDK_BIN"),
-            os.environ.get("LUMO_SDK_ROOT"),
-            os.environ.get("LUMO_NATIVE_PATH"),
-            os.environ.get("LUMO_NATIVE_DLL"),
-            os.environ.get("LUMO_NATIVE_LIBRARY"),
-            os.environ.get("GENICAM_GENTL64_PATH"),
-            os.environ.get("PV_GENICAM_GENTL64_DIR"),
-            r"C:\Windows\System32",
-            r"C:\Windows\System32\Specim",
-        ]
+        explicit_paths = _explicit_runtime_paths()
+        paths: list[str] = [str(path) for path in explicit_paths]
+        if not explicit_paths:
+            paths.extend(
+                [
+                    os.environ.get("LUMO_NATIVE_PATH"),
+                    os.environ.get("LUMO_NATIVE_LIBRARY"),
+                    os.environ.get("GENICAM_GENTL64_PATH"),
+                    os.environ.get("PV_GENICAM_GENTL64_DIR"),
+                ]
+            )
+        paths.extend([r"C:\Windows\System32", r"C:\Windows\System32\Specim"])
 
         for candidate in _candidate_library_paths():
             if candidate.lower().endswith(".dll"):
@@ -416,26 +433,27 @@ def _prepare_runtime_search_paths() -> None:
                     pass
 
         cti_dirs: list[str] = []
-        for root in _SPECIM_ROOTS:
-            for bin_dir in _SPECIM_BIN_CANDIDATES:
-                candidate = Path(root) / bin_dir
-                if candidate.exists():
-                    paths.append(str(candidate))
-                    for cti in candidate.glob("*.cti"):
+        if not explicit_paths:
+            for root in _SPECIM_ROOTS:
+                for bin_dir in _SPECIM_BIN_CANDIDATES:
+                    candidate = Path(root) / bin_dir
+                    if candidate.exists():
+                        paths.append(str(candidate))
+                        for cti in candidate.glob("*.cti"):
+                            if cti.is_file():
+                                parent = str(cti.parent)
+                                if parent not in paths:
+                                    paths.append(parent)
+                                if parent not in cti_dirs:
+                                    cti_dirs.append(parent)
+                if root.exists():
+                    for cti in Path(root).glob("*.cti"):
                         if cti.is_file():
                             parent = str(cti.parent)
                             if parent not in paths:
                                 paths.append(parent)
                             if parent not in cti_dirs:
                                 cti_dirs.append(parent)
-            if root.exists():
-                for cti in Path(root).glob("*.cti"):
-                    if cti.is_file():
-                        parent = str(cti.parent)
-                        if parent not in paths:
-                            paths.append(parent)
-                        if parent not in cti_dirs:
-                            cti_dirs.append(parent)
 
         if cti_dirs and not os.environ.get("GENICAM_GENTL64_PATH"):
             os.environ["GENICAM_GENTL64_PATH"] = ";".join(cti_dirs)

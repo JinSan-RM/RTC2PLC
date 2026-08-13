@@ -54,7 +54,7 @@ class LumoCameraServiceRuntimeTests(unittest.TestCase):
             with patch(
                 "src.utils.lumo_sdk_runtime.read_windows_file_version",
                 return_value="2020-519",
-            ), patch.object(
+            ), patch.dict(os.environ, {}, clear=False), patch.object(
                 lumo_camera_service,
                 "_import_camera_module",
                 side_effect=import_camera_module,
