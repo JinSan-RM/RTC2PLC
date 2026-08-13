@@ -668,7 +668,7 @@ def build_default_camera_connection_config():
             "camera": {
                 "band_count": 224,
                 "spatial_width": 640,
-                "integration_time_us": 4000,
+                "integration_time_us": 5000,
                 "line_rate_hz": 100.0,
                 "rgb_bands": [32, 96, 160],
             },
