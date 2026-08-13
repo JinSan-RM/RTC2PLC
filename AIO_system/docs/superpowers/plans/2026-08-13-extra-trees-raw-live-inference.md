@@ -295,16 +295,16 @@ Run the Step 2 command again.
 
 Expected: four tests pass with no failures or errors.
 
-- [ ] **Step 5: Run pixel-inference and PLS-DA regression coverage**
+- [ ] **Step 5: Run repository regression coverage**
 
 Run:
 
 ```powershell
 $env:PYTHONPATH = "$PWD\src\module\spectral_runtime_full_kit"
-& 'C:\Users\withwe\srccode\RTC2PLC\AIO_system\env\Scripts\python.exe' -m unittest discover -s src\module\spectral_runtime_full_kit\tests -p 'test_*.py' -v
+& 'C:\Users\withwe\srccode\RTC2PLC\AIO_system\env\Scripts\python.exe' -m unittest discover -s test -p 'test_*.py' -v
 ```
 
-Expected: the existing spectral runtime tests pass; any pre-existing environment-only skip is reported as SKIP rather than ERROR.
+Expected: all 14 current repository tests pass, including the four new classical loader tests and the existing FX17e runtime tests.
 
 - [ ] **Step 6: Commit the adapter**
 
