@@ -633,9 +633,10 @@ DEFAULT_SPECTRAL_MODEL_BUNDLE_PATH = str(
     / "20260602T005958Z-default-runtime-bundle-20260521T063330Z-plsda-model"
 )
 DEFAULT_SPECTRAL_MODEL_PATH = str(
-    Path(DEFAULT_SPECTRAL_MODEL_BUNDLE_PATH)
+    Path(__file__).resolve().parents[1]
+    / "AI"
     / "model"
-    / "20260521T063330Z-plsda-model.pkl"
+    / "20260625T084252Z-extra-trees-raw-model.pkl"
 )
 
 
