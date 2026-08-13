@@ -14,6 +14,7 @@ SELECTED_MODEL = Path(
     r"C:\Users\withwe\srccode\RTC2PLC\AIO_system\src\AI\model"
 ) / "20260625T084252Z-extra-trees-raw-model.pkl"
 SCREENSHOT_PATH = PROJECT_ROOT / "log" / "fx17e-extra-trees-live.png"
+CAMERA_SCREENSHOT_PATH = PROJECT_ROOT / "log" / "fx17e-extra-trees-camera.png"
 EVIDENCE_PATH = PROJECT_ROOT / "log" / "fx17e-extra-trees-live.json"
 
 
@@ -68,6 +69,7 @@ def main() -> int:
 
     SCREENSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
     SCREENSHOT_PATH.unlink(missing_ok=True)
+    CAMERA_SCREENSHOT_PATH.unlink(missing_ok=True)
     EVIDENCE_PATH.unlink(missing_ok=True)
 
     import app as app_module
@@ -120,11 +122,13 @@ def main() -> int:
 
     state: dict[str, Any] = {
         "inference_payloads": [],
+        "display_payload": {},
         "inference_status_messages": [],
         "scan_result": {},
         "errors": [],
         "popups": [],
         "screenshot_saved": False,
+        "camera_screenshot_saved": False,
         "capture_requested": False,
         "timed_out": False,
         "worker_finished": False,
@@ -139,8 +143,12 @@ def main() -> int:
 
     def build_evidence() -> dict[str, object]:
         inference_payloads = state["inference_payloads"]
-        first_payload = inference_payloads[0] if inference_payloads else {}
-        pixel_summary = first_payload.get("pixel_summary", {}) if isinstance(first_payload, dict) else {}
+        display_payload = state["display_payload"]
+        if not display_payload and inference_payloads:
+            display_payload = inference_payloads[0]
+        pixel_summary = (
+            display_payload.get("pixel_summary", {}) if isinstance(display_payload, dict) else {}
+        )
         if not isinstance(pixel_summary, dict):
             pixel_summary = {}
         stream_result = state["scan_result"]
@@ -164,17 +172,29 @@ def main() -> int:
             "lumo_status_text": page.lumo_status_label.text(),
             "inference_status_text": page.hyper_camera.inference_status_label.text(),
             "class_names": pixel_summary.get("class_names", []),
-            "first_total_objects": first_payload.get("total_objects") if isinstance(first_payload, dict) else None,
-            "first_objects_per_class": (
-                first_payload.get("objects_per_class") if isinstance(first_payload, dict) else None
+            "captured_total_objects": (
+                display_payload.get("total_objects") if isinstance(display_payload, dict) else None
             ),
-            "first_frame_start": first_payload.get("frame_start") if isinstance(first_payload, dict) else None,
-            "first_frame_end": first_payload.get("frame_end") if isinstance(first_payload, dict) else None,
-            "first_width": first_payload.get("width") if isinstance(first_payload, dict) else None,
-            "first_height": first_payload.get("height") if isinstance(first_payload, dict) else None,
+            "captured_objects_per_class": (
+                display_payload.get("objects_per_class") if isinstance(display_payload, dict) else None
+            ),
+            "captured_frame_start": (
+                display_payload.get("frame_start") if isinstance(display_payload, dict) else None
+            ),
+            "captured_frame_end": (
+                display_payload.get("frame_end") if isinstance(display_payload, dict) else None
+            ),
+            "captured_width": (
+                display_payload.get("width") if isinstance(display_payload, dict) else None
+            ),
+            "captured_height": (
+                display_payload.get("height") if isinstance(display_payload, dict) else None
+            ),
             "scan_result": stream_result,
             "screenshot_path": str(SCREENSHOT_PATH),
             "screenshot_saved": bool(state["screenshot_saved"]),
+            "camera_screenshot_path": str(CAMERA_SCREENSHOT_PATH),
+            "camera_screenshot_saved": bool(state["camera_screenshot_saved"]),
             "worker_finished": bool(state["worker_finished"]),
             "timed_out": bool(state["timed_out"]),
             "errors": list(state["errors"]),
@@ -199,6 +219,7 @@ def main() -> int:
                 bool(evidence.get("model_ready_messages")),
                 classes == {"HDPE", "PP", "PS", "background"},
                 bool(evidence.get("screenshot_saved")),
+                bool(evidence.get("camera_screenshot_saved")),
                 bool(evidence.get("worker_finished")),
                 not bool(evidence.get("timed_out")),
                 not bool(evidence.get("errors")),
@@ -232,6 +253,11 @@ def main() -> int:
         state["screenshot_saved"] = bool(
             not pixmap.isNull() and pixmap.save(str(SCREENSHOT_PATH), "PNG")
         )
+        camera_pixmap = page.hyper_camera.grab()
+        state["camera_screenshot_saved"] = bool(
+            not camera_pixmap.isNull()
+            and camera_pixmap.save(str(CAMERA_SCREENSHOT_PATH), "PNG")
+        )
         page.on_lumo_stop_scan()
 
     def on_inference(payload: object) -> None:
@@ -239,8 +265,11 @@ def main() -> int:
             state["inference_payloads"].append(dict(payload))
         if state["capture_requested"]:
             return
+        if not isinstance(payload, dict) or int(payload.get("total_objects") or 0) <= 0:
+            return
+        state["display_payload"] = dict(payload)
         state["capture_requested"] = True
-        QTimer.singleShot(750, capture_and_stop)
+        QTimer.singleShot(100, capture_and_stop)
 
     def start_inference() -> None:
         if not page.lumo_inference_btn.isEnabled():

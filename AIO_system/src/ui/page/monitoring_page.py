@@ -483,13 +483,17 @@ class LumoStreamWorker(QThread):
         from features.bands import build_pseudo_rgb_preview
         from runtime.calibration import apply_runtime_calibration
         from runtime.objectizer import objectize_class_map
-        from runtime.pixel_inference import build_pixel_overlay, infer_pixel_map, summarize_pixel_map
+        from runtime.pixel_inference import (
+            build_pixel_overlay,
+            infer_pixel_map_from_probabilities,
+            summarize_pixel_map,
+        )
 
         cube_window = np.stack([np.asarray(line) for line in line_chunk], axis=0)
         calibration_result = apply_runtime_calibration(cube_window, runtime.calibration_context)
         inference_cube = calibration_result.cube
         params = runtime.params
-        pixel_result = infer_pixel_map(
+        pixel_result = infer_pixel_map_from_probabilities(
             model=runtime.model,
             cube=inference_cube,
             confidence_threshold=float(getattr(params, "threshold", 0.5)),
