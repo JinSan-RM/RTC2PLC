@@ -1303,10 +1303,13 @@ class CameraTab(QWidget):
         return path.resolve()
 
     def _list_lumo_devices(self):
-        return list_lumo_devices()
+        return list_lumo_devices(self._hyper_section("lumo"))
 
     def _find_lumo_network(self, mac_address="", interface_name=None):
-        return find_lumo_network(interface_name=interface_name)
+        return find_lumo_network(
+            interface_name=interface_name,
+            lumo_config=self._hyper_section("lumo"),
+        )
 
     def _find_lumo_device_index(self, devices, *, mac_address="", ip_address=""):
         return find_lumo_device_index(devices, mac_address=mac_address, ip_address=ip_address)

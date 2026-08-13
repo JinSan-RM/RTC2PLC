@@ -3,18 +3,35 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
 from src.utils.config_util import DEFAULT_LUMO_MAC_ADDRESS
+from src.utils.lumo_sdk_runtime import (
+    DEFAULT_LUMO_SDK_ROOT,
+    DEFAULT_LUMO_SDK_VERSION,
+    LumoSdkRuntime,
+    configure_lumo_sdk_runtime,
+)
 
 
-def ensure_lumo_module_path() -> None:
+def _import_camera_module():
+    from specim_lumo_camera_kit import SpecimLumoCameraModule
+
+    return SpecimLumoCameraModule
+
+
+def ensure_lumo_module_path(
+    lumo_config: Mapping[str, Any] | None = None,
+) -> LumoSdkRuntime:
+    runtime = configure_lumo_sdk_runtime(lumo_config)
     module_root = Path(__file__).resolve().parents[1] / "module" / "specim_lumo_camera_kit"
     module_path = str(module_root)
     if module_root.exists() and module_path not in sys.path:
         sys.path.insert(0, module_path)
+    _import_camera_module()
+    return runtime
 
 
 def lumo_camera_payload(app_config: dict[str, Any] | None) -> dict[str, Any]:
@@ -36,6 +53,8 @@ def lumo_camera_payload(app_config: dict[str, Any] | None) -> dict[str, Any]:
     payload["lumo"]["interface_name"] = sanitize_lumo_interface_name(
         payload["lumo"].get("interface_name")
     ) or ""
+    payload["lumo"].setdefault("sdk_root", str(DEFAULT_LUMO_SDK_ROOT))
+    payload["lumo"].setdefault("sdk_version", DEFAULT_LUMO_SDK_VERSION)
     payload["lumo"].setdefault("provider_mode", "native")
     payload["lumo"].setdefault("grab_timeout_ms", 5000)
     payload["lumo"].setdefault("initialize_timeout_s", 60.0)
@@ -50,16 +69,21 @@ def sanitize_lumo_interface_name(value: Any) -> str | None:
     return text
 
 
-def list_lumo_devices() -> list[dict[str, Any]]:
-    ensure_lumo_module_path()
-    from specim_lumo_camera_kit import SpecimLumoCameraModule
+def list_lumo_devices(
+    lumo_config: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    ensure_lumo_module_path(lumo_config)
+    SpecimLumoCameraModule = _import_camera_module()
 
     devices = SpecimLumoCameraModule.list_devices()
     return devices if isinstance(devices, list) else []
 
 
-def find_lumo_network(interface_name: str | None = None) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    ensure_lumo_module_path()
+def find_lumo_network(
+    interface_name: str | None = None,
+    lumo_config: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    ensure_lumo_module_path(lumo_config)
     from specim_lumo_camera_kit import (
         find_lumo_neighbor_by_mac,
         list_local_network_adapters,
@@ -166,10 +190,14 @@ def find_lumo_device_index(
 
 def lumo_status_snapshot(app_config: dict[str, Any] | None) -> dict[str, Any]:
     payload = lumo_camera_payload(app_config)
-    interface_name = sanitize_lumo_interface_name(payload.get("lumo", {}).get("interface_name"))
-    manual_ip = str(payload.get("lumo", {}).get("ip_address") or "").strip()
-    network, candidates = find_lumo_network(interface_name=interface_name)
-    devices = list_lumo_devices()
+    lumo_config = payload.get("lumo", {})
+    interface_name = sanitize_lumo_interface_name(lumo_config.get("interface_name"))
+    manual_ip = str(lumo_config.get("ip_address") or "").strip()
+    network, candidates = find_lumo_network(
+        interface_name=interface_name,
+        lumo_config=lumo_config,
+    )
+    devices = list_lumo_devices(lumo_config)
     device_index = find_lumo_device_index(
         devices,
         ip_address=str(network.get("ip_address", "")) if network else "",

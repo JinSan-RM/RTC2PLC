@@ -13,6 +13,11 @@ from PySide6.QtCore import Qt, QPropertyAnimation, QEasingCurve, Property, QRect
 from PySide6.QtGui import QPainter, QColor, QFont
 import shiboken6
 
+from src.utils.lumo_sdk_runtime import (
+    DEFAULT_LUMO_SDK_ROOT,
+    DEFAULT_LUMO_SDK_VERSION,
+)
+
 # ============================================================
 # Breeze Runtime
 # ============================================================
@@ -668,6 +673,8 @@ def build_default_camera_connection_config():
                 "rgb_bands": [32, 96, 160],
             },
             "lumo": {
+                "sdk_root": str(DEFAULT_LUMO_SDK_ROOT),
+                "sdk_version": DEFAULT_LUMO_SDK_VERSION,
                 "auto_from_local_network": False,
                 "serial_number": "",
                 "interface_name": "",

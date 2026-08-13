@@ -153,20 +153,23 @@ class LumoStreamWorker(QThread):
         self.status_ready.emit("스트리밍 준비")
         stream_worker = None
         try:
-            ensure_lumo_module_path()
+            payload = lumo_camera_payload(self.app_config)
+            lumo = payload.setdefault("lumo", {})
+            ensure_lumo_module_path(lumo)
             from specim_lumo_camera_kit import SpecimLumoCameraModule
             from specim_lumo_camera_kit.stream_worker import StreamWorker
 
-            payload = lumo_camera_payload(self.app_config)
-            lumo = payload.setdefault("lumo", {})
             manual_ip = str(lumo.get("ip_address") or "").strip()
             interface_name = sanitize_lumo_interface_name(lumo.get("interface_name"))
-            network, _candidates = find_lumo_network(interface_name=interface_name)
+            network, _candidates = find_lumo_network(
+                interface_name=interface_name,
+                lumo_config=lumo,
+            )
             if network:
                 lumo["interface_name"] = str(network.get("interface_alias") or "")
                 lumo["ip_address"] = str(network.get("ip_address") or "")
 
-            devices = list_lumo_devices()
+            devices = list_lumo_devices(lumo)
             device_index = find_lumo_device_index(
                 devices,
                 mac_address=DEFAULT_LUMO_MAC_ADDRESS,
