@@ -129,6 +129,16 @@ class LumoInferenceSinglePassTests(unittest.TestCase):
         self.assertEqual(len(plc_payloads), 1)
         self.assertTrue(plc_payloads[0]["_ui_consumed"])
 
+    def test_async_result_handler_relays_payload_to_monitoring_page(self):
+        worker = LumoStreamWorker({}, enable_inference=True)
+        relayed = []
+        worker.inference_ready.connect(relayed.append)
+        payload = {"window_index": 3, "total_objects": 1, "objects": []}
+
+        worker._on_async_inference_result(payload)
+
+        self.assertEqual(relayed, [payload])
+
     def test_prepared_reflectance_matches_shared_calibration(self):
         raw = np.arange(3 * 2 * 4, dtype=np.uint16).reshape(3, 2, 4) + 10
         dark = np.full((2, 4), 5, dtype=np.float32)

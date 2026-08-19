@@ -281,7 +281,6 @@ class LumoStreamWorker(QThread):
                     queue_max_windows=max(1, int(inference_config.get("inference_queue_max_windows", 4))),
                 )
                 self._inference_worker = inference_worker
-                inference_worker.result_ready.connect(self.inference_ready.emit)
                 inference_worker.result_ready.connect(self._on_async_inference_result)
                 inference_worker.health_ready.connect(self._on_async_inference_health)
                 inference_worker.overrun_ready.connect(self._on_async_inference_overrun)
@@ -428,7 +427,14 @@ class LumoStreamWorker(QThread):
     def _on_async_inference_result(self, payload):
         total = int(payload.get("total_objects", 0)) if isinstance(payload, dict) else 0
         window_index = int(payload.get("window_index", 0)) + 1 if isinstance(payload, dict) else 0
+        self.inference_ready.emit(payload)
         self.inference_status_ready.emit(f"추론: 객체 {total} / window {window_index}")
+        if total > 0:
+            log(
+                "[INFO] Lumo inference objects: "
+                f"window={window_index}, total={total}, "
+                f"objects={payload.get('objects', [])}"
+            )
 
     def _on_async_inference_health(self, payload):
         if not isinstance(payload, dict):
