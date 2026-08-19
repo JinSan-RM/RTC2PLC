@@ -19,7 +19,11 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(FULL_KIT_ROOT) not in sys.path:
     sys.path.insert(0, str(FULL_KIT_ROOT))
 
-from runtime.calibration import RuntimeCalibrationContext
+from runtime.calibration import (
+    RuntimeCalibrationContext,
+    apply_runtime_calibration,
+    prepare_runtime_calibration,
+)
 from runtime_module import InferenceRuntimeParams
 from src.ui.page.monitoring_page import (
     CameraView,
@@ -48,6 +52,23 @@ class _ProbabilityOnlyModel:
 
 
 class LumoInferenceSinglePassTests(unittest.TestCase):
+    def test_prepared_reflectance_matches_shared_calibration(self):
+        raw = np.arange(3 * 2 * 4, dtype=np.uint16).reshape(3, 2, 4) + 10
+        dark = np.full((2, 4), 5, dtype=np.float32)
+        white = np.full((2, 4), 30, dtype=np.float32)
+        context = RuntimeCalibrationContext(
+            input_kind="reflectance",
+            dark_reference=dark,
+            white_reference=white,
+        )
+
+        expected = apply_runtime_calibration(raw, context).cube
+        actual = prepare_runtime_calibration(context).apply(raw)
+
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+        self.assertEqual(actual.dtype, np.float32)
+        self.assertTrue(actual.flags.c_contiguous)
+
     def test_inference_display_renders_detection_overlays(self):
         class FakeRect:
             def __init__(self, x, y, width, height):

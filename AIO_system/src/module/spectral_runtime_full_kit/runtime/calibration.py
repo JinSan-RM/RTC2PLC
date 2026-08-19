@@ -45,6 +45,71 @@ class RuntimeCalibrationResult:
     summary: dict[str, object]
 
 
+@dataclass(slots=True)
+class PreparedRuntimeCalibration:
+    input_kind: str
+    dark: np.ndarray | None = None
+    safe_denominator: np.ndarray | None = None
+    valid_mask: np.ndarray | None = None
+    clip_min: float = 0.0
+    clip_max: float = 1.5
+    invalid_fill: float = 0.0
+    epsilon: float = 1e-6
+    absorbance_clip_max: float = 10.0
+
+    def apply(self, cube: np.ndarray) -> np.ndarray:
+        array = np.asarray(cube)
+        if self.input_kind == "raw":
+            return np.ascontiguousarray(array)
+        data = array.astype(np.float32, copy=False)
+        reflectance = (data - self.dark) / self.safe_denominator
+        reflectance = np.where(self.valid_mask, reflectance, self.invalid_fill)
+        reflectance = np.clip(reflectance, self.clip_min, self.clip_max)
+        reflectance = np.ascontiguousarray(reflectance.astype(np.float32, copy=False))
+        if self.input_kind == "absorbance":
+            return reflectance_to_absorbance(
+                reflectance,
+                epsilon=self.epsilon,
+                clip_max=self.absorbance_clip_max,
+            )
+        return reflectance
+
+
+def prepare_runtime_calibration(
+    context: RuntimeCalibrationContext | None,
+) -> PreparedRuntimeCalibration:
+    if context is None:
+        return PreparedRuntimeCalibration(input_kind="raw")
+    input_kind = normalize_runtime_input_kind(context.input_kind)
+    if input_kind == "raw":
+        return PreparedRuntimeCalibration(input_kind="raw")
+    if context.dark_reference is None or context.white_reference is None:
+        raise ValueError(f"{input_kind} runtime input requires dark and white references.")
+    if float(context.epsilon) <= 0.0:
+        raise ValueError("epsilon must be positive.")
+    if float(context.clip_max) <= float(context.clip_min):
+        raise ValueError("clip_max must be greater than clip_min.")
+    dark = np.asarray(context.dark_reference, dtype=np.float32)
+    white = np.asarray(context.white_reference, dtype=np.float32)
+    if dark.ndim != 2 or white.shape != dark.shape:
+        raise ValueError("runtime calibration references must be matching 2D arrays")
+    dark = np.ascontiguousarray(dark[None, :, :])
+    denominator = np.asarray(white - dark[0], dtype=np.float32)[None, :, :]
+    valid_mask = np.abs(denominator) >= float(context.epsilon)
+    safe_denominator = np.where(valid_mask, denominator, 1.0).astype(np.float32, copy=False)
+    return PreparedRuntimeCalibration(
+        input_kind=input_kind,
+        dark=dark,
+        safe_denominator=np.ascontiguousarray(safe_denominator),
+        valid_mask=np.ascontiguousarray(valid_mask),
+        clip_min=float(context.clip_min),
+        clip_max=float(context.clip_max),
+        invalid_fill=float(context.invalid_fill),
+        epsilon=float(context.epsilon),
+        absorbance_clip_max=float(context.absorbance_clip_max),
+    )
+
+
 def normalize_runtime_input_kind(value: object) -> str:
     normalized = str(value or "raw").strip().lower()
     if normalized not in {"raw", "reflectance", "absorbance"}:

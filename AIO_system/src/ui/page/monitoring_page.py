@@ -5,6 +5,7 @@ import traceback
 import sys
 import time
 import copy
+import uuid
 
 from collections import deque
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ from src.utils.lumo_camera_service import (
     lumo_status_snapshot,
     sanitize_lumo_interface_name,
 )
+from src.module.lumo_live_pipeline import LumoInferenceWindow
+from src.ui.lumo_inference_worker import LumoInferenceProcessor, LumoInferenceWorker
 
 DEFAULT_PLASTIC_LEGEND_INFO = [
     {"Name": "PET", "Color": "#258FD0"},
@@ -97,6 +100,44 @@ class LiveInferenceRuntime:
     window_index: int = 0
 
 
+class LumoWindowAssembler:
+    """Own copied lines and submit complete immutable inference windows."""
+
+    def __init__(self, *, session_id, window_size, stride, rgb_bands, submit):
+        self.session_id = str(session_id)
+        self.window_size = max(1, int(window_size))
+        self.stride = max(1, int(stride))
+        self.rgb_bands = tuple(int(value) for value in rgb_bands)
+        self.submit = submit
+        self.lines = deque()
+        self.frame_numbers = deque()
+        self.timestamps = deque()
+        self.window_index = 0
+
+    def append(self, line, *, frame_number, timestamp_monotonic_s):
+        self.lines.append(np.array(line, copy=True, order="C"))
+        self.frame_numbers.append(int(frame_number))
+        self.timestamps.append(float(timestamp_monotonic_s))
+        if len(self.lines) < self.window_size:
+            return None
+        window = LumoInferenceWindow.from_lines(
+            session_id=self.session_id,
+            window_index=self.window_index,
+            lines=list(self.lines)[: self.window_size],
+            frame_numbers=list(self.frame_numbers)[: self.window_size],
+            timestamps_monotonic_s=list(self.timestamps)[: self.window_size],
+            rgb_bands=self.rgb_bands,
+        )
+        accepted = self.submit(window)
+        self.window_index += 1
+        remove_count = min(self.stride, len(self.lines))
+        for _ in range(remove_count):
+            self.lines.popleft()
+            self.frame_numbers.popleft()
+            self.timestamps.popleft()
+        return accepted
+
+
 class LumoStatusWorker(QThread):
     """Background status probe for Lumo camera network/native discovery."""
 
@@ -133,9 +174,13 @@ class LumoStreamWorker(QThread):
         self._stop_requested = False
         self._camera = None
         self._stream_worker = None
+        self._inference_worker = None
 
     def stop(self):
         self._stop_requested = True
+        inference_worker = self._inference_worker
+        if inference_worker is not None:
+            inference_worker.stop_accepting()
         worker = self._stream_worker
         if worker is not None:
             try:
@@ -215,6 +260,8 @@ class LumoStreamWorker(QThread):
             self.status_ready.emit("스트리밍 중")
             rgb_bands = tuple(getattr(source.settings, "rgb_bands", (32, 96, 160)))
             inference_runtime = None
+            inference_worker = None
+            inference_assembler = None
             if self.enable_inference:
                 try:
                     inference_runtime = self._build_inference_runtime(rgb_bands)
@@ -222,12 +269,40 @@ class LumoStreamWorker(QThread):
                     self.inference_status_ready.emit(f"추론 준비 실패: {exc}")
                     log(f"[ERROR] live spectral inference setup failed: {exc}")
 
+            if inference_runtime is not None:
+                inference_config = self._hyperspectral_inference_config()
+                processor = LumoInferenceProcessor(
+                    model=inference_runtime.model,
+                    params=inference_runtime.params,
+                    calibration_context=inference_runtime.calibration_context,
+                )
+                inference_worker = LumoInferenceWorker(
+                    processor=processor,
+                    queue_max_windows=max(1, int(inference_config.get("inference_queue_max_windows", 4))),
+                )
+                self._inference_worker = inference_worker
+                inference_worker.result_ready.connect(self.inference_ready.emit)
+                inference_worker.result_ready.connect(self._on_async_inference_result)
+                inference_worker.health_ready.connect(self._on_async_inference_health)
+                inference_worker.overrun_ready.connect(self._on_async_inference_overrun)
+                inference_worker.error_ready.connect(self._on_async_inference_error)
+                inference_worker.start()
+                inference_assembler = LumoWindowAssembler(
+                    session_id=uuid.uuid4().hex,
+                    window_size=max(1, int(getattr(inference_runtime.params, "window_size", 32))),
+                    stride=max(1, int(getattr(inference_runtime.params, "stride", 32))),
+                    rgb_bands=rgb_bands,
+                    submit=inference_worker.submit,
+                )
+
             frame_count = 0
             timeout_frames = 0
             last_frame_received_at = time.monotonic()
             frame_timeout_s = 0.5
             max_idle_seconds = 30.0
-            ui_emit_interval_s = 1.0 / 60.0
+            inference_config = self._hyperspectral_inference_config()
+            preview_max_fps = float(inference_config.get("preview_max_fps", 30.0) or 30.0)
+            ui_emit_interval_s = 1.0 / max(1.0, min(60.0, preview_max_fps))
             preview_batch = []
             last_preview_emit_at = time.monotonic()
             measured_rx_fps = 0.0
@@ -296,12 +371,11 @@ class LumoStreamWorker(QThread):
                 )
                 flush_preview_batch()
 
-                if self.enable_inference:
-                    self._process_live_inference_frame(
-                        inference_runtime,
+                if inference_assembler is not None:
+                    inference_assembler.append(
                         frame_data,
-                        timestamp_s,
-                        frame_count,
+                        frame_number=frame_number,
+                        timestamp_monotonic_s=timestamp_s,
                     )
                 elif last_frame_received_at - last_rate_log_at >= 5.0:
                     log(
@@ -331,6 +405,11 @@ class LumoStreamWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             self.error_ready.emit(str(exc))
         finally:
+            inference_worker = self._inference_worker
+            self._inference_worker = None
+            if inference_worker is not None:
+                inference_worker.stop(drain=False)
+                inference_worker.wait(2000)
             worker = self._stream_worker
             self._stream_worker = None
             if worker is not None:
@@ -345,6 +424,29 @@ class LumoStreamWorker(QThread):
                     camera.disconnect()
                 except Exception:
                     pass
+
+    def _on_async_inference_result(self, payload):
+        total = int(payload.get("total_objects", 0)) if isinstance(payload, dict) else 0
+        window_index = int(payload.get("window_index", 0)) + 1 if isinstance(payload, dict) else 0
+        self.inference_status_ready.emit(f"추론: 객체 {total} / window {window_index}")
+
+    def _on_async_inference_health(self, payload):
+        if not isinstance(payload, dict):
+            return
+        log(
+            "[INFO] Lumo inference health: "
+            f"queue={payload.get('queue_depth', 0)}, "
+            f"latency={float(payload.get('latest_latency_s', 0.0)):.3f}s"
+        )
+
+    def _on_async_inference_overrun(self, payload):
+        depth = payload.get("queue_depth", 0) if isinstance(payload, dict) else 0
+        self.inference_status_ready.emit(f"추론 과부하: 대기 {depth} (PLC 전달 중지 필요)")
+        log(f"[ERROR] Lumo inference queue overrun: {payload}")
+
+    def _on_async_inference_error(self, message):
+        self.inference_status_ready.emit(f"추론 오류: {message}")
+        log(f"[ERROR] live spectral inference failed: {message}")
 
     def _ensure_spectral_runtime_path(self):
         runtime_root = Path(__file__).resolve().parents[2] / "module" / "spectral_runtime_full_kit"
