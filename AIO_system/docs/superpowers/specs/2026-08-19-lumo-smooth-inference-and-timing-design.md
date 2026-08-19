@@ -1,7 +1,7 @@
 # Lumo Smooth Live Inference and Timing Design
 
 **Date:** 2026-08-19
-**Status:** Pending user review
+**Status:** Approved by user
 **Scope:** Make the existing `추론 스트리밍` path display FX17e lines smoothly, align spectral-object boxes with their real captured lines, and schedule Lumo PLC output from a calibrated capture-time reference.
 
 ## 1. Objective
