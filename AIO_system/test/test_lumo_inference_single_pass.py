@@ -30,6 +30,7 @@ from src.ui.page.monitoring_page import (
     HyperSpectralData,
     LiveInferenceRuntime,
     LumoStreamWorker,
+    MonitoringPage,
 )
 from test_classical_model_loading import build_payload
 
@@ -52,6 +53,82 @@ class _ProbabilityOnlyModel:
 
 
 class LumoInferenceSinglePassTests(unittest.TestCase):
+    def test_lumo_result_displays_enriched_objects_independently_of_plc(self):
+        displayed = []
+        page = SimpleNamespace(
+            on_object_detected=lambda info, classification: displayed.append(
+                (info, classification)
+            )
+        )
+        payload = {
+            "objects": [
+                {
+                    "class": "PP",
+                    "bbox": [10, 5, 20, 7],
+                    "x0": 10,
+                    "x1_exclusive": 30,
+                    "start_frame": 105,
+                    "end_frame": 111,
+                }
+            ]
+        }
+
+        MonitoringPage._display_lumo_inference_payload(page, payload)
+
+        self.assertEqual(len(displayed), 1)
+        self.assertEqual(displayed[0][1], "PP")
+        self.assertEqual(
+            displayed[0][0],
+            {"x0": 10, "x1": 30, "y0": 5, "y1": 12, "start_frame": 105, "end_frame": 111},
+        )
+
+    def test_lumo_result_reaches_display_and_plc_once(self):
+        displayed = []
+        plc_payloads = []
+
+        class Page:
+            _lumo_shutting_down = False
+
+            def __init__(self):
+                self.hyper_camera = SimpleNamespace(
+                    is_running=True,
+                    process_hyperspectral_inference=lambda _payload: None,
+                )
+                self.app = SimpleNamespace(
+                    managers=SimpleNamespace(
+                        comm_manager=SimpleNamespace(
+                            process_lumo_inference_payload=plc_payloads.append
+                        )
+                    )
+                )
+
+            def _log_lumo_plc_ui_skip(self, *_args, **_kwargs):
+                return None
+
+            def on_object_detected(self, info, classification):
+                displayed.append((info, classification))
+
+            def _display_lumo_inference_payload(self, payload):
+                return MonitoringPage._display_lumo_inference_payload(self, payload)
+
+        payload = {
+            "frame_start": 100,
+            "objects": [
+                {
+                    "class": "PS",
+                    "bbox": [20, 2, 16, 5],
+                    "start_frame": 102,
+                    "end_frame": 106,
+                }
+            ],
+        }
+
+        MonitoringPage.on_lumo_inference_frame(Page(), payload)
+
+        self.assertEqual(len(displayed), 1)
+        self.assertEqual(len(plc_payloads), 1)
+        self.assertTrue(plc_payloads[0]["_ui_consumed"])
+
     def test_prepared_reflectance_matches_shared_calibration(self):
         raw = np.arange(3 * 2 * 4, dtype=np.uint16).reshape(3, 2, 4) + 10
         dark = np.full((2, 4), 5, dtype=np.float32)

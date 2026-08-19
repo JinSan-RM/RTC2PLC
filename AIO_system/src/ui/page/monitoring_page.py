@@ -1881,18 +1881,59 @@ class MonitoringPage(QWidget):
         except Exception as exc:
             log(f"[ERROR] Lumo inference display update failed: {exc}")
 
+        self._display_lumo_inference_payload(info)
+
         managers = getattr(self.app, "managers", None)
         comm_manager = getattr(managers, "comm_manager", None)
         processor = getattr(comm_manager, "process_lumo_inference_payload", None)
         if callable(processor):
             try:
-                processor(info)
+                plc_payload = dict(info) if isinstance(info, dict) else info
+                if isinstance(plc_payload, dict):
+                    plc_payload["_ui_consumed"] = True
+                processor(plc_payload)
             except Exception as exc:
                 log(f"[ERROR] Lumo PLC payload processing failed: {exc}")
         else:
             self._log_lumo_plc_ui_skip(
                 "processor_unavailable",
                 "[WARNING] Lumo PLC processor unavailable",
+            )
+
+    def _display_lumo_inference_payload(self, payload):
+        if not isinstance(payload, dict):
+            return
+        objects = payload.get("objects", [])
+        if not isinstance(objects, list):
+            return
+        frame_start = int(payload.get("frame_start", 0) or 0)
+        for obj in objects:
+            if not isinstance(obj, dict):
+                continue
+            classification = str(obj.get("class", "")).strip().upper()
+            bbox = obj.get("bbox", [])
+            if not classification or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                continue
+            try:
+                x, y, width, height = [int(value) for value in bbox]
+                x0 = int(obj.get("x0", x))
+                x1 = int(obj.get("x1_exclusive", x + width))
+                start_frame = int(obj.get("start_frame", frame_start + y))
+                end_frame = int(obj.get("end_frame", start_frame + height - 1))
+            except (TypeError, ValueError):
+                continue
+            if x1 <= x0 or end_frame < start_frame:
+                continue
+            self.on_object_detected(
+                {
+                    "x0": x0,
+                    "x1": x1,
+                    "y0": y,
+                    "y1": y + height,
+                    "start_frame": start_frame,
+                    "end_frame": end_frame,
+                },
+                classification,
             )
 
     def on_lumo_inference_status(self, message):

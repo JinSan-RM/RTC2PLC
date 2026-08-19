@@ -954,7 +954,7 @@ class CommManager(threading.Thread):
                 "start_frame": frame_start,
                 "end_frame": frame_end,
             }
-            if hasattr(self.app, "on_obj_detected"):
+            if not bool(payload.get("_ui_consumed")) and hasattr(self.app, "on_obj_detected"):
                 self.app.on_obj_detected(event_info, classification)
 
             if size == "large":
