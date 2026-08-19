@@ -770,6 +770,7 @@ class CameraTab(QWidget):
                     bool(self.model_use_bundle_params.isChecked()) and model_info["source"] == "bundle"
                 )
                 inference_config["reference_paths"] = dict(model_info["reference_paths"])
+                self._set_model_input_kind(model_info["input_kind"])
                 self.model_reference_mode.setText("사용" if model_info["reference_required"] else "미사용")
                 self._set_reference_inputs(model_info["reference_paths"])
             else:
@@ -928,6 +929,7 @@ class CameraTab(QWidget):
             return
 
         self.model_bundle_path.setText(str(model_info["display_path"]))
+        self._set_model_input_kind(model_info["input_kind"])
         self.model_reference_mode.setText("사용" if model_info["reference_required"] else "미사용")
         self._set_reference_inputs(model_info["reference_paths"])
         self._sync_reference_controls()
@@ -1071,10 +1073,6 @@ class CameraTab(QWidget):
 
         selected_path = self._resolve_path(value)
         requested_input_kind = self._normalize_model_input_kind(model_input_kind)
-        if requested_input_kind == "raw" and not (
-            selected_path.is_file() and selected_path.suffix.lower() == ".pkl"
-        ):
-            raise ValueError("raw 입력 타입은 .pkl 모델 파일만 선택할 수 있습니다.")
 
         if selected_path.is_file() and selected_path.suffix.lower() == ".pkl":
             return self._validate_direct_model_path(
@@ -1118,9 +1116,20 @@ class CameraTab(QWidget):
             )
             or "raw"
         ).strip().lower()
-        input_kind = self._normalize_model_input_kind(model_input_kind or manifest_input_kind)
-        if input_kind not in {"raw", "reflectance", "absorbance"}:
-            raise ValueError(f"지원하지 않는 model input kind입니다: {input_kind}")
+        if manifest_input_kind not in {"raw", "reflectance", "absorbance"}:
+            raise ValueError(
+                "지원하지 않는 bundle model input kind입니다: "
+                f"{manifest_input_kind or '<missing>'}"
+            )
+        input_kind = self._load_direct_model_input_kind(
+            model_path,
+            fallback=manifest_input_kind,
+        )
+        if input_kind != manifest_input_kind:
+            raise ValueError(
+                "bundle model input kind mismatch: "
+                f"manifest={manifest_input_kind}, model={input_kind}"
+            )
 
         bundle_reference_paths = self._bundle_reference_paths(bundle_path, manifest)
         reference_paths = {}
@@ -1168,7 +1177,10 @@ class CameraTab(QWidget):
         if model_path.suffix.lower() != ".pkl":
             raise ValueError(f"직접 선택 모델은 .pkl 파일이어야 합니다.\n{model_path}")
 
-        input_kind = self._normalize_model_input_kind(model_input_kind)
+        input_kind = self._load_direct_model_input_kind(
+            model_path,
+            fallback=model_input_kind,
+        )
         reference_paths = {}
         if input_kind in {"reflectance", "absorbance"}:
             reference_paths["dark_mean"] = str(
@@ -1220,6 +1232,34 @@ class CameraTab(QWidget):
         value = self.model_input_kind.currentData()
         return self._normalize_model_input_kind(value)
 
+    def _set_model_input_kind(self, value):
+        input_kind = self._normalize_model_input_kind(value)
+        index = self.model_input_kind.findData(input_kind)
+        if index >= 0:
+            self.model_input_kind.setCurrentIndex(index)
+
+    def _load_direct_model_input_kind(self, model_path, *, fallback=None):
+        kit_root = Path(__file__).resolve().parents[3] / "module" / "spectral_runtime_full_kit"
+        kit_path = str(kit_root)
+        if kit_path not in sys.path:
+            sys.path.insert(0, kit_path)
+
+        from models.infer import load_model
+
+        try:
+            model = load_model(Path(model_path))
+        except Exception as exc:
+            raise ValueError(
+                f"모델 파일을 읽을 수 없습니다.\n{Path(model_path)}\n{exc}"
+            ) from exc
+        declared_input_kind = getattr(model, "training_input_kind", None)
+        if declared_input_kind is None:
+            return self._normalize_model_input_kind(fallback)
+        input_kind = str(declared_input_kind).strip().lower()
+        if input_kind not in {"raw", "reflectance", "absorbance"}:
+            raise ValueError(f"지원하지 않는 model input kind입니다: {input_kind or '<missing>'}")
+        return input_kind
+
     def _normalize_model_input_kind(self, value):
         kind = str(value or "raw").strip().lower()
         if kind not in {"raw", "reflectance", "absorbance"}:
@@ -1241,8 +1281,6 @@ class CameraTab(QWidget):
     def _is_bundle_path_selected(self):
         value = self.model_bundle_path.text().strip()
         if not value:
-            return False
-        if self._selected_model_input_kind() == "raw":
             return False
         path = self._resolve_path(value)
         return path.is_dir() or path.name == "model_bundle.json"

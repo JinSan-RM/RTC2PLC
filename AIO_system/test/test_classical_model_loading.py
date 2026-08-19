@@ -16,7 +16,7 @@ if str(FULL_KIT_ROOT) not in sys.path:
 load_model = importlib.import_module("models.infer").load_model
 
 
-def build_payload(*, classes=(0, 1)):
+def build_payload(*, classes=(0, 1), input_kind="raw"):
     X_raw = np.asarray(
         [[0.0, 9.0, 0.0], [0.1, 8.0, 0.2], [1.0, 7.0, 1.0], [1.1, 6.0, 1.2]],
         dtype=np.float32,
@@ -26,7 +26,7 @@ def build_payload(*, classes=(0, 1)):
     return {
         "version": "classical-pipeline.v1",
         "model_name": "extra_trees",
-        "training_input_kind": "raw",
+        "training_input_kind": input_kind,
         "training_input_band_count": 3,
         "class_names": ["left", "right"],
         "estimator": estimator,
@@ -72,6 +72,51 @@ class ClassicalModelLoadingTests(unittest.TestCase):
         self.assertEqual(predicted.shape, (2,))
         self.assertEqual(probabilities.shape, (2, 2))
         np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
+
+    def test_loads_reflectance_classical_pipeline(self):
+        model = self.load_payload(build_payload(input_kind="reflectance"))
+
+        probabilities = model.predict_proba(
+            np.asarray([[0.05, 0.25, 0.05], [1.05, 0.75, 1.05]], dtype=np.float32)
+        )
+
+        self.assertEqual(model.training_input_kind, "reflectance")
+        self.assertEqual(probabilities.shape, (2, 2))
+        np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
+
+    def test_loads_absorbance_classical_pipeline(self):
+        model = self.load_payload(build_payload(input_kind="absorbance"))
+
+        probabilities = model.predict_proba(
+            np.asarray([[0.05, 0.25, 0.05], [1.05, 0.75, 1.05]], dtype=np.float32)
+        )
+
+        self.assertEqual(model.training_input_kind, "absorbance")
+        self.assertEqual(probabilities.shape, (2, 2))
+        np.testing.assert_allclose(probabilities.sum(axis=1), 1.0)
+
+    def test_auto_reference_qc_contract_uses_inclusive_valid_band_range(self):
+        payload = build_payload(input_kind="reflectance")
+        payload["training_input_band_count"] = 5
+        payload["preprocessor"]["config"].update(
+            {
+                "valid_band_first": 1,
+                "valid_band_last": 3,
+                "band_contract_mode": "auto_from_reference_qc",
+            }
+        )
+        payload["preprocessor"]["trimmed_band_indices"] = [1, 2, 3]
+        payload["preprocessor"]["selected_band_indices"] = [1, 3]
+        model = self.load_payload(payload)
+
+        transformed = model.preprocessor.transform(
+            np.asarray([[100.0, 0.1, 999.0, 0.2, -100.0]], dtype=np.float32)
+        )
+
+        np.testing.assert_allclose(
+            transformed,
+            np.asarray([[0.1, 0.2]], dtype=np.float32),
+        )
 
     def test_rejects_wrong_input_band_count(self):
         model = self.load_payload(build_payload())

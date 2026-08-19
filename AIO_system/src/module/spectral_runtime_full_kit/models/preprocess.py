@@ -124,16 +124,31 @@ class SpectrumPreprocessor:
     def _apply_base_transforms(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         n_bands = X.shape[1]
         contract_mode = str(self.config.band_contract_mode or "edge_trim").strip().lower()
-        if contract_mode != "edge_trim":
+        if contract_mode == "edge_trim":
+            low = max(0, int(self.config.edge_bands_low))
+            high = max(0, int(self.config.edge_bands_high))
+            if low + high >= n_bands:
+                raise ValueError(
+                    f"edge band trimming is too aggressive: low={low}, high={high}, n_bands={n_bands}"
+                )
+            band_indices = np.arange(low, n_bands - high, dtype=np.int64)
+        elif contract_mode == "auto_from_reference_qc":
+            first = self.config.valid_band_first
+            last = self.config.valid_band_last
+            if first is None or last is None:
+                raise ValueError(
+                    "auto_from_reference_qc requires valid_band_first and valid_band_last"
+                )
+            first = int(first)
+            last = int(last)
+            if first < 0 or last < first or last >= n_bands:
+                raise ValueError(
+                    "invalid auto_from_reference_qc band range: "
+                    f"first={first}, last={last}, n_bands={n_bands}"
+                )
+            band_indices = np.arange(first, last + 1, dtype=np.int64)
+        else:
             raise ValueError(f"Unsupported band contract mode: {contract_mode}")
-        low = max(0, int(self.config.edge_bands_low))
-        high = max(0, int(self.config.edge_bands_high))
-        if low + high >= n_bands:
-            raise ValueError(
-                f"edge band trimming is too aggressive: low={low}, high={high}, n_bands={n_bands}"
-            )
-
-        band_indices = np.arange(low, n_bands - high, dtype=np.int64)
         X_out = X[:, band_indices].astype(np.float32, copy=False)
 
         if self.config.use_savgol:

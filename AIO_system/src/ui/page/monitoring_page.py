@@ -285,17 +285,16 @@ class LumoStreamWorker(QThread):
                 frame_number = int(getattr(frame, "index", frame_count))
                 timestamp_s = float(getattr(frame, "timestamp_monotonic_s", time.monotonic()))
 
-                if not self.enable_inference:
-                    display_width = int(frame_data.shape[1]) if frame_data.ndim == 2 else 640
-                    preview_batch.append(
-                        {
-                            "frame_number": frame_number,
-                            "width": display_width,
-                            "data_body": lumo_line_to_rgb_bytes(frame_data, rgb_bands),
-                            "timestamp_s": timestamp_s,
-                        }
-                    )
-                    flush_preview_batch()
+                display_width = int(frame_data.shape[1]) if frame_data.ndim == 2 else 640
+                preview_batch.append(
+                    {
+                        "frame_number": frame_number,
+                        "width": display_width,
+                        "data_body": lumo_line_to_rgb_bytes(frame_data, rgb_bands),
+                        "timestamp_s": timestamp_s,
+                    }
+                )
+                flush_preview_batch()
 
                 if self.enable_inference:
                     self._process_live_inference_frame(
@@ -313,8 +312,7 @@ class LumoStreamWorker(QThread):
                     )
                     last_rate_log_at = last_frame_received_at
 
-            if not self.enable_inference:
-                flush_preview_batch(force=True)
+            flush_preview_batch(force=True)
             stream_worker.wait(timeout_s=2.0)
             if stream_worker.stats.error and not self._stop_requested:
                 raise RuntimeError(str(stream_worker.stats.error))
@@ -373,13 +371,14 @@ class LumoStreamWorker(QThread):
 
         self._ensure_spectral_runtime_path()
         from models.infer import load_model
-        from runtime.calibration import RuntimeCalibrationContext
+        from runtime.calibration import RuntimeCalibrationContext, normalize_runtime_input_kind
         from runtime_module import InferenceRuntimeParams, SpectralRuntimeModule
 
         model_source = str(inference_config.get("model_source") or "model_file").strip().lower()
         bundle_value = str(inference_config.get("model_bundle_path") or "").strip()
         model_value = str(inference_config.get("model_path") or "").strip()
         calibration_context = None
+        model = None
 
         if model_source == "bundle" and bundle_value:
             module = SpectralRuntimeModule.from_bundle(
@@ -393,14 +392,28 @@ class LumoStreamWorker(QThread):
             params = InferenceRuntimeParams.from_mapping(inference_config, base=params)
             model_path = module.model_path
             calibration_context = params.calibration_context
+            model = load_model(model_path)
+            declared_input_kind = getattr(model, "training_input_kind", None)
+            if declared_input_kind is not None:
+                manifest_input_kind = normalize_runtime_input_kind(
+                    getattr(calibration_context, "input_kind", "raw")
+                )
+                model_input_kind = normalize_runtime_input_kind(declared_input_kind)
+                if model_input_kind != manifest_input_kind:
+                    raise ValueError(
+                        "bundle model input kind mismatch: "
+                        f"manifest={manifest_input_kind}, model={model_input_kind}"
+                    )
         else:
             if not model_value:
                 self.inference_status_ready.emit("추론: 모델 없음")
                 return None
             model_path = Path(model_value).resolve()
-            input_kind = str(inference_config.get("model_input_kind") or "raw").strip().lower()
-            if input_kind not in {"raw", "reflectance", "absorbance"}:
-                input_kind = "raw"
+            model = load_model(model_path)
+            configured_input_kind = inference_config.get("model_input_kind") or "raw"
+            input_kind = normalize_runtime_input_kind(
+                getattr(model, "training_input_kind", None) or configured_input_kind
+            )
             reference_paths = inference_config.get("reference_paths", {})
             reference_paths = dict(reference_paths) if isinstance(reference_paths, dict) else {}
             if input_kind in {"reflectance", "absorbance"}:
@@ -424,7 +437,8 @@ class LumoStreamWorker(QThread):
                 base=InferenceRuntimeParams(calibration_context=calibration_context),
             )
 
-        model = load_model(model_path)
+        if model is None:
+            model = load_model(model_path)
         self.inference_status_ready.emit(f"추론: 준비 ({Path(model_path).name})")
         return LiveInferenceRuntime(
             model=model,
@@ -1037,7 +1051,10 @@ class CameraView(QFrame):
 
     def process_hyperspectral_line_batch(self, info):
         """여러 라인을 버퍼에 반영하고 화면은 한 번만 갱신한다."""
-        if self.img_data is None or self.hyperspectral_display_mode != "raw":
+        if (
+            self.img_data is None
+            or self.hyperspectral_display_mode not in {"raw", "inference"}
+        ):
             return
 
         if isinstance(info, dict):
@@ -1134,38 +1151,12 @@ class CameraView(QFrame):
             return False
 
     def process_hyperspectral_inference(self, info):
-        """추론 스트리밍 이미지 처리"""
+        """원본 미리보기를 유지하고 추론 결과 이미지는 별도로 렌더링하지 않는다."""
         if (
             self.img_data is None
-            or self.img_data.inference_buffer is None
             or self.hyperspectral_display_mode != "inference"
         ):
             return
-
-        try:
-            width = int(info.get("width", 0))
-            height = int(info.get("height", 0))
-            data_body = info.get("data_body", b"")
-            if width <= 0 or height <= 0:
-                return
-
-            frame_array = np.frombuffer(data_body, dtype=np.uint8)
-            expected_size = width * height * 3
-            if frame_array.size != expected_size:
-                log(f"잘못된 추론 이미지 크기: {frame_array.size} (예상: {expected_size})")
-                return
-
-            image = frame_array.reshape(height, width, 3)
-            for row in image:
-                self.img_data.inference_buffer.append(np.ascontiguousarray(row))
-
-            current_time = time.time()
-            if current_time - self.img_data.inference_last_update_time >= self.img_data.update_interval:
-                self.update_hyperspectral_inference_image()
-                self.img_data.inference_last_update_time = current_time
-        except Exception as e:
-            log(f"추론 이미지 처리 오류: {str(e)}")
-            log(traceback.format_exc())
 
     # def update_stats(self):
     #     """통계 업데이트"""
@@ -1269,7 +1260,7 @@ class CameraView(QFrame):
 
     def update_hyperspectral_overlay(self):
         """물체 감지 오버레이"""
-        if self.hyperspectral_display_mode != "raw":
+        if self.hyperspectral_display_mode not in {"raw", "inference"}:
             return
         # 현재 화면 범위를 벗어난 오래된 오버레이 정보 정리
         while self.img_data.overlay_info:

@@ -43,9 +43,10 @@ class ClassicalPipeline:
             raise ValueError(f"unsupported classical model name: {model_name or '<missing>'}")
 
         input_kind = str(payload.get("training_input_kind") or "").strip().lower()
-        if input_kind != "raw":
+        if input_kind not in {"raw", "reflectance", "absorbance"}:
             raise ValueError(
-                f"classical model input kind must be raw, got: {input_kind or '<missing>'}"
+                "classical model input kind must be one of raw, reflectance, absorbance; "
+                f"got: {input_kind or '<missing>'}"
             )
 
         try:
@@ -108,7 +109,8 @@ class ClassicalPipeline:
             raise ValueError(f"expected a 2D spectral matrix, got shape={X_array.shape!r}")
         if X_array.shape[1] != self.training_input_band_count:
             raise ValueError(
-                f"expected {self.training_input_band_count} raw bands, got {X_array.shape[1]}"
+                f"expected {self.training_input_band_count} {self.training_input_kind} bands, "
+                f"got {X_array.shape[1]}"
             )
 
         transformed = self.preprocessor.transform(X_array)
