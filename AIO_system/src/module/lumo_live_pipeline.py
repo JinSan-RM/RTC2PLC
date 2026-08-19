@@ -34,8 +34,8 @@ class LumoInferenceWindow:
         timestamps = np.asarray(self.timestamps_monotonic_s, dtype=np.float64)
         if not np.all(np.isfinite(timestamps)):
             raise ValueError("timestamps must be finite")
-        if np.any(np.diff(timestamps) <= 0.0):
-            raise ValueError("timestamps must be strictly increasing")
+        if np.any(np.diff(timestamps) < 0.0):
+            raise ValueError("timestamps must be non-decreasing")
         owned = np.array(cube, copy=True, order="C")
         owned.setflags(write=False)
         object.__setattr__(self, "cube", owned)

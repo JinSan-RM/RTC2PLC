@@ -35,7 +35,7 @@ class LumoInferenceWindowTests(unittest.TestCase):
         invalid = (
             ([1], [1.0, 2.0]),
             ([1, 1], [1.0, 2.0]),
-            ([1, 2], [1.0, 1.0]),
+            ([1, 2], [1.1, 1.0]),
             ([1, 2], [1.0, float("nan")]),
         )
         for frames, timestamps in invalid:
@@ -49,6 +49,18 @@ class LumoInferenceWindowTests(unittest.TestCase):
                         timestamps_monotonic_s=timestamps,
                         rgb_bands=(0, 1, 2),
                     )
+
+    def test_accepts_equal_native_timestamps_from_adjacent_camera_lines(self):
+        window = LumoInferenceWindow.from_lines(
+            session_id="session-1",
+            window_index=0,
+            lines=[np.zeros((2, 3), dtype=np.uint16) for _ in range(2)],
+            frame_numbers=[1, 2],
+            timestamps_monotonic_s=[1.0, 1.0],
+            rgb_bands=(0, 1, 2),
+        )
+
+        self.assertEqual(window.timestamps_monotonic_s, (1.0, 1.0))
 
     def test_maps_bbox_rows_through_native_metadata(self):
         window = LumoInferenceWindow.from_lines(
