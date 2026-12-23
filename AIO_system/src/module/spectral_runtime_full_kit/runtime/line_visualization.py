@@ -122,8 +122,11 @@ def build_object_box_overlay(
     height, width = int(image_array.shape[0]), int(image_array.shape[1])
     image = Image.fromarray(image_array.copy(), mode="RGB")
     draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default()
-    border_width = max(1, min(width, height) // 300)
+    try:
+        font = ImageFont.load_default(size=max(13, min(21, width // 60)))
+    except TypeError:  # Pillow < 10.1
+        font = ImageFont.load_default()
+    border_width = max(1, min(4, width // 480))
     color_by_class_name = {
         str(class_name): tuple(
             int(v)
@@ -156,7 +159,9 @@ def build_object_box_overlay(
                 continue
             class_name = str(raw_object.get("class", "unknown"))
             color = color_by_class_name.get(class_name, (255, 255, 255))
-            draw.rectangle((x0, y0, x1, y1), outline=color, width=border_width)
+            # Keep dark class colors visible against a dark conveyor.
+            outline = tuple(max(90, channel) for channel in color)
+            draw.rectangle((x0, y0, x1, y1), outline=outline, width=border_width)
             _draw_object_label(
                 draw=draw,
                 text=_format_object_label(class_name, raw_object.get("confidence")),
@@ -199,17 +204,13 @@ def _draw_object_label(
         return
     x, y = xy
     text_width, text_height = _measure_text(draw, text, font)
-    label_width = min(width - x, text_width + 4)
-    if label_width <= 2:
-        return
-    label_height = min(height - y, text_height + 3)
-    if label_height <= 2:
-        return
-    y_top = max(0, y - label_height) if y >= label_height else y
-    x_right = min(width - 1, x + label_width)
-    y_bottom = min(height - 1, y_top + label_height)
-    draw.rectangle((x, y_top, x_right, y_bottom), fill=(0, 0, 0), outline=color)
-    draw.text((x + 2, y_top + 1), text, fill=color, font=font)
+    label_width = min(width, text_width + 8)
+    label_height = min(height, text_height + 6)
+    x = min(x, width - label_width)
+    top = y - label_height if y >= label_height else min(y, height - label_height)
+    draw.rectangle((x, top, x + label_width - 1, top + label_height - 1), fill=(12, 16, 20), outline=color)
+    offset = draw.textbbox((0, 0), text, font=font)[1] if hasattr(draw, "textbbox") else 0
+    draw.text((x + 4, top + 3 - offset), text, fill=(255, 255, 255), font=font)
 
 
 def _measure_text(

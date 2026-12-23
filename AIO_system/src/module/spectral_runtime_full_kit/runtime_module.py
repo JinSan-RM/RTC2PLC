@@ -234,7 +234,7 @@ class RuntimeOutputResult:
         outputs: dict[str, str] = {}
         if self.dashboard_path is not None:
             outputs["dashboard_html"] = str(self.dashboard_path)
-        for key in ("line_preview_png", "line_overlay_png", "line_class_map_png"):
+        for key in ("line_preview_png", "line_overlay_png", "line_class_map_png", "line_object_overlay_png"):
             value = paths.get(key)
             if value:
                 outputs[key] = str(value)
@@ -331,11 +331,15 @@ class SpectralRuntimeModule:
         session_dir: Path,
         params: InferenceRuntimeParams | None = None,
         output_label_prefix: str = "portable-replay-runtime",
+        prepared_model: object | None = None,
+        preflight: dict[str, object] | None = None,
     ) -> RuntimeOutputResult:
         runtime_params = self._resolve_params(params)
         config = ReplayRuntimeExecutionConfig(
             app_config=self.app_config,
             session_dir=Path(session_dir),
+            prepared_model=prepared_model,
+            preflight=preflight,
             model_path=self.model_path,
             output_root=self.output_root,
             window_size=int(runtime_params.window_size),

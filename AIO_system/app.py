@@ -32,7 +32,6 @@ from src.utils.config_util import (
     PRCS_HTH_CHECK_TERM, MAX_PRCS_DEAD_COUNT,
     ProcessCheckVars,
     USE_FEEDER_CAM, FEEDER_AIR_TERM,
-    DEFAULT_LUMO_MAC_ADDRESS,
     build_default_camera_connection_config,
 )
 from src.utils.logger import log
@@ -754,10 +753,12 @@ class App():
                 json.dump(self.config, f, indent=4)
 
             log("[INFO] config saved")
+            return True
         except IOError as ioe:
             log(f"[ERROR] config file io error: {ioe}")
         except Exception as e:
             log(f"[ERROR] config file save failed: {e}")
+        return False
 
     def _merge_default_config(self, dst, defaults):
         changed = False
@@ -790,10 +791,6 @@ class App():
         if not isinstance(lumo_config, dict):
             lumo_config = {}
             hyper_config["lumo"] = lumo_config
-            changed = True
-
-        if lumo_config.get("mac_address") != DEFAULT_LUMO_MAC_ADDRESS:
-            lumo_config["mac_address"] = DEFAULT_LUMO_MAC_ADDRESS
             changed = True
 
         interface_name = str(lumo_config.get("interface_name") or "").strip()

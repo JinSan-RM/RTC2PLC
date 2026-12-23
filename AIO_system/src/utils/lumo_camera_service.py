@@ -8,6 +8,9 @@ from typing import Any
 import numpy as np
 
 from src.utils.config_util import DEFAULT_LUMO_MAC_ADDRESS
+from src.module.specim_gige.base import CameraSettings, FrameSource
+from src.module.specim_gige.local_network import list_local_network_adapters, normalize_mac_address
+from src.module.specim_gige.direct_backend import build_gige_provider, direct_camera_backend
 
 
 def ensure_lumo_module_path() -> None:
@@ -32,7 +35,10 @@ def lumo_camera_payload(app_config: dict[str, Any] | None) -> dict[str, Any]:
         "lumo": dict(lumo) if isinstance(lumo, dict) else {},
         "breeze_compat": dict(breeze_compat) if isinstance(breeze_compat, dict) else {},
     }
-    payload["lumo"]["mac_address"] = DEFAULT_LUMO_MAC_ADDRESS
+    payload["camera_model"] = hyper.get("camera_model", "fx17e")
+    payload["camera_backend"] = direct_camera_backend(hyper)
+    payload["gige"] = dict(hyper.get("gige") or {})
+    payload["lumo"].setdefault("mac_address", "" if payload["camera_backend"] == "gige" else DEFAULT_LUMO_MAC_ADDRESS)
     payload["lumo"]["interface_name"] = sanitize_lumo_interface_name(
         payload["lumo"].get("interface_name")
     ) or ""
@@ -58,49 +64,34 @@ def list_lumo_devices() -> list[dict[str, Any]]:
     return devices if isinstance(devices, list) else []
 
 
-def find_lumo_network(interface_name: str | None = None) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+def find_lumo_network(
+    interface_name: str | None = None, *, mac_address: str = DEFAULT_LUMO_MAC_ADDRESS,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     ensure_lumo_module_path()
-    from specim_lumo_camera_kit import (
-        find_lumo_neighbor_by_mac,
-        list_local_network_adapters,
-        list_lumo_remote_neighbors,
-        normalize_mac_address,
-        select_lumo_local_adapter,
-    )
+    from specim_lumo_camera_kit import list_lumo_remote_neighbors
 
     requested_interface = sanitize_lumo_interface_name(interface_name)
     adapters = list_local_network_adapters(timeout_seconds=5.0)
-    selected_adapter = None
-    if requested_interface:
-        selected_adapter = select_lumo_local_adapter(adapters, preferred_interface=requested_interface)
-
-    resolved_interface = selected_adapter.name if selected_adapter is not None else None
-    local_ips = [
-        ip
+    if requested_interface and not any(
+        adapter.name.casefold() == requested_interface.casefold() and adapter.media_connected
         for adapter in adapters
-        for ip in adapter.ipv4_addresses
-        if adapter.media_connected and ip
+    ):
+        return None, []
+    local_ips = [
+        ip for adapter in adapters if adapter.media_connected
+        for ip in adapter.ipv4_addresses if ip
     ]
-
     candidates = list_lumo_remote_neighbors(
-        interface_name=resolved_interface,
+        interface_name=requested_interface,
         local_ipv4_addresses=local_ips,
         timeout_seconds=5.0,
     )
-
-    neighbor = find_lumo_neighbor_by_mac(
-        mac_address=DEFAULT_LUMO_MAC_ADDRESS,
-        interface_name=resolved_interface,
-        local_ipv4_addresses=local_ips,
-        timeout_seconds=5.0,
-    )
-    if neighbor is None and resolved_interface:
-        neighbor = find_lumo_neighbor_by_mac(
-            mac_address=DEFAULT_LUMO_MAC_ADDRESS,
-            interface_name=None,
-            local_ipv4_addresses=local_ips,
-            timeout_seconds=5.0,
-        )
+    target = normalize_mac_address(mac_address)
+    neighbor = next((
+        item for item in candidates
+        if target and normalize_mac_address(item.link_layer_address) == target
+        and (not requested_interface or item.interface_alias.casefold() == requested_interface.casefold())
+    ), None)
 
     if neighbor is None:
         return None, [candidate.to_dict() for candidate in candidates]
@@ -109,7 +100,7 @@ def find_lumo_network(interface_name: str | None = None) -> tuple[dict[str, Any]
     network = {
         "ip_address": neighbor.ip_address,
         "interface_alias": neighbor.interface_alias,
-        "mac_address": normalize_mac_address(neighbor.link_layer_address or DEFAULT_LUMO_MAC_ADDRESS),
+        "mac_address": normalize_mac_address(neighbor.link_layer_address or mac_address),
         "neighbor_state": neighbor.state,
         "local_ipv4_addresses": list(adapter.ipv4_addresses) if adapter else local_ips,
     }
@@ -164,14 +155,42 @@ def find_lumo_device_index(
     return None
 
 
+def open_gige_camera(payload: dict[str, Any]) -> FrameSource:
+    """Only called by the stream worker after an explicit stream start."""
+    camera = payload["camera"]
+    settings = CameraSettings(
+        band_count=int(camera["band_count"]),
+        spatial_width=int(camera["spatial_width"]),
+        integration_time_us=int(camera["integration_time_us"]),
+        line_rate_hz=float(camera["line_rate_hz"]),
+        rgb_bands=tuple(camera["rgb_bands"]),
+        mirror_line=bool(payload["breeze_compat"].get("mirror_line", False)),
+    )
+    return build_gige_provider(None, payload).open(settings)
+
+
 def lumo_status_snapshot(app_config: dict[str, Any] | None) -> dict[str, Any]:
     payload = lumo_camera_payload(app_config)
+    if payload["camera_backend"] == "gige":
+        # A status check is discovery only. Never claim control or start streaming.
+        device = build_gige_provider(None, payload).find_device()
+        return {
+            "network": {"interface_alias": device.interface_name, "ip_address": device.ip_address,
+                        "mac_address": device.mac_address},
+            "devices": [device.model],
+            "device_index": device.model,
+            "connected": True,
+            "network_connected": True,
+            "camera_backend": "gige",
+        }
+    mac_address = payload["lumo"]["mac_address"]
     interface_name = sanitize_lumo_interface_name(payload.get("lumo", {}).get("interface_name"))
     manual_ip = str(payload.get("lumo", {}).get("ip_address") or "").strip()
-    network, candidates = find_lumo_network(interface_name=interface_name)
+    network, candidates = find_lumo_network(interface_name=interface_name, mac_address=mac_address)
     devices = list_lumo_devices()
     device_index = find_lumo_device_index(
         devices,
+        mac_address=mac_address,
         ip_address=str(network.get("ip_address", "")) if network else "",
     )
     return {

@@ -8,7 +8,6 @@ import copy
 
 from collections import deque
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -34,8 +33,10 @@ from src.utils.logger import log
 from src.utils.config_util import (
     UI_PATH, MAX_IMG_LINES, clear_layout, CAMERA_CONFIGS
 )
+from src.module.specim_gige import inference as spectral
+from src.function.spectral_plc import SpectralSession
 from src.utils.lumo_camera_service import (
-    DEFAULT_LUMO_MAC_ADDRESS,
+    open_gige_camera,
     ensure_lumo_module_path,
     find_lumo_device_index,
     find_lumo_network,
@@ -90,15 +91,18 @@ class LiveInferenceRuntime:
     params: Any
     calibration_context: Any
     rgb_bands: tuple[int, int, int]
+    source_shape: tuple[int, int]
     line_buffer: list
     timestamp_buffer: list
+    number_buffer: list
     buffer_start_index: int = 0
     next_window_start: int = 0
     window_index: int = 0
+    object_stream: Any = None
 
 
 class LumoStatusWorker(QThread):
-    """Background status probe for Lumo camera network/native discovery."""
+    """Probe the selected Specim camera using the configured transport."""
 
     status_ready = Signal(object)
     error_ready = Signal(str)
@@ -115,10 +119,12 @@ class LumoStatusWorker(QThread):
 
 
 class LumoStreamWorker(QThread):
-    """Open Lumo camera and stream lines into the monitoring view."""
+    """Stream Specim lines from GigE Vision or Lumo SDK into the monitoring view."""
 
     line_ready = Signal(object)
     line_batch_ready = Signal(object)
+    inference_line_received = Signal()
+    device_ready = Signal(object, object)
     inference_ready = Signal(object)
     inference_status_ready = Signal(str)
     status_ready = Signal(str)
@@ -130,14 +136,18 @@ class LumoStreamWorker(QThread):
         self.app_config = copy.deepcopy(app_config or {})
         self.frames = None if frames is None else int(frames)
         self.enable_inference = bool(enable_inference)
+        config = self.app_config.get("camera_connection_config", {}).get("hyperspectral", {})
+        self.plc_session = SpectralSession(config) if self.enable_inference else None
         self._stop_requested = False
         self._camera = None
         self._stream_worker = None
 
     def stop(self):
         self._stop_requested = True
+        if self.plc_session is not None:
+            self.plc_session.stop()
         worker = self._stream_worker
-        if worker is not None:
+        if worker is not None and self._camera is not None:
             try:
                 worker.stop(timeout_s=2.0)
             except Exception:
@@ -149,76 +159,109 @@ class LumoStreamWorker(QThread):
             except Exception:
                 pass
 
+    def _open_sdk(self, payload):
+        ensure_lumo_module_path()
+        from specim_lumo_camera_kit import SpecimLumoCameraModule
+        from specim_lumo_camera_kit.stream_worker import StreamWorker
+
+        lumo = payload.setdefault("lumo", {})
+        manual_ip = str(lumo.get("ip_address") or "").strip()
+        interface_name = sanitize_lumo_interface_name(lumo.get("interface_name"))
+        network, _candidates = find_lumo_network(
+            interface_name=interface_name, mac_address=lumo.get("mac_address", "")
+        )
+        if network:
+            lumo["interface_name"] = str(network.get("interface_alias") or "")
+            lumo["ip_address"] = str(network.get("ip_address") or "")
+
+        devices = list_lumo_devices()
+        device_index = find_lumo_device_index(
+            devices,
+            mac_address=lumo.get("mac_address", ""),
+            ip_address=str(network.get("ip_address", "")) if network else "",
+        )
+        if device_index is not None:
+            lumo["device_index"] = int(device_index)
+        if network is None and manual_ip and not interface_name:
+            lumo["auto_from_local_network"] = False
+            lumo["interface_name"] = ""
+            lumo["mac_address"] = ""
+            lumo["target_mac_address"] = ""
+            lumo["skip_scan"] = False
+        elif network is None and not manual_ip:
+            raise RuntimeError(
+                "Lumo 카메라 네트워크를 찾을 수 없습니다. "
+                "이더넷 연결/어댑터 이름을 확인하거나 Camera IP를 수동 입력해주세요."
+            )
+
+        self.status_ready.emit("카메라 연결 중")
+        camera = SpecimLumoCameraModule.from_config_payload(payload)
+        self._camera = camera
+        if network:
+            camera.config.ip_address = str(network.get("ip_address") or "") or None
+        elif manual_ip:
+            camera.config.interface_name = interface_name
+            camera.config.ip_address = manual_ip
+            if not interface_name:
+                camera.config.mac_address = None
+            camera.config.device_index = int(device_index or lumo.get("device_index", 0))
+            camera.config.skip_scan = False
+        elif device_index is not None:
+            camera.config.interface_name = None
+            camera.config.ip_address = None
+            camera.config.mac_address = None
+            camera.config.device_index = int(device_index)
+            camera.config.skip_scan = False
+
+        status = camera.connect()
+        source = camera.source
+        if source is None:
+            raise RuntimeError("Lumo camera source was not opened.")
+
+        return source, status, network, device_index, StreamWorker
+
     def run(self):
         self.status_ready.emit("스트리밍 준비")
         stream_worker = None
+        gige_source = None
         try:
-            ensure_lumo_module_path()
-            from specim_lumo_camera_kit import SpecimLumoCameraModule
-            from specim_lumo_camera_kit.stream_worker import StreamWorker
-
             payload = lumo_camera_payload(self.app_config)
-            lumo = payload.setdefault("lumo", {})
-            manual_ip = str(lumo.get("ip_address") or "").strip()
-            interface_name = sanitize_lumo_interface_name(lumo.get("interface_name"))
-            network, _candidates = find_lumo_network(interface_name=interface_name)
-            if network:
-                lumo["interface_name"] = str(network.get("interface_alias") or "")
-                lumo["ip_address"] = str(network.get("ip_address") or "")
+            selected = None
+            if self.enable_inference:
+                self.inference_status_ready.emit("추론 모델 확인 중")
+                config = self.app_config["camera_connection_config"]["hyperspectral"]
+                selected = spectral.configured_model(config)
+                spectral.prepare(selected, config, spectral.camera_shape(config))
+                if selected.profile:
+                    spectral.profiles.read_tuning(selected, config)
+                    self.inference_status_ready.emit("RAW 객체 · 빈 벨트에서 시작하세요")
+                if self._stop_requested:
+                    self.scan_finished.emit({"frame_count": 0, "stopped": True})
+                    return
+            if payload["camera_backend"] == "gige":
+                from src.module.specim_gige.stream_worker import StreamWorker
 
-            devices = list_lumo_devices()
-            device_index = find_lumo_device_index(
-                devices,
-                mac_address=DEFAULT_LUMO_MAC_ADDRESS,
-                ip_address=str(network.get("ip_address", "")) if network else "",
-            )
-            if device_index is not None:
-                lumo["device_index"] = int(device_index)
-            if network is None and manual_ip:
-                lumo["auto_from_local_network"] = False
-                lumo["interface_name"] = ""
-                lumo["mac_address"] = ""
-                lumo["target_mac_address"] = ""
-                lumo["skip_scan"] = False
-            elif network is None:
-                raise RuntimeError(
-                    "Lumo 카메라 네트워크를 찾을 수 없습니다. "
-                    "이더넷 연결/어댑터 이름을 확인하거나 Camera IP를 수동 입력해주세요."
-                )
-
-            self.status_ready.emit("카메라 연결 중")
-            camera = SpecimLumoCameraModule.from_config_payload(payload)
-            self._camera = camera
-            if network:
-                camera.config.ip_address = str(network.get("ip_address") or "") or None
-            elif manual_ip:
-                camera.config.interface_name = None
-                camera.config.ip_address = manual_ip
-                camera.config.mac_address = None
-                camera.config.device_index = int(device_index or lumo.get("device_index", 0))
-                camera.config.skip_scan = False
-            elif device_index is not None:
-                camera.config.interface_name = None
-                camera.config.ip_address = None
-                camera.config.mac_address = None
-                camera.config.device_index = int(device_index)
-                camera.config.skip_scan = False
-
-            status = camera.connect()
-            source = camera.source
-            if source is None:
-                raise RuntimeError("Lumo camera source was not opened.")
-
-            self.status_ready.emit("스트리밍 중")
+                self.status_ready.emit("GigE 카메라 연결 중")
+                gige_source = source = open_gige_camera(payload)
+                status = source.get_status()
+                device_index = status.get("model")
+                network = {"ip_address": status.get("ip_address"), "interface_alias": status.get("interface_name")}
+            else:
+                source, status, network, device_index, StreamWorker = self._open_sdk(payload)
+            if self._stop_requested:
+                self.scan_finished.emit({"frame_count": 0, "stopped": True})
+                return
             rgb_bands = tuple(getattr(source.settings, "rgb_bands", (32, 96, 160)))
             inference_runtime = None
             if self.enable_inference:
-                try:
-                    inference_runtime = self._build_inference_runtime(rgb_bands)
-                except Exception as exc:  # noqa: BLE001
-                    self.inference_status_ready.emit(f"추론 준비 실패: {exc}")
-                    log(f"[ERROR] live spectral inference setup failed: {exc}")
+                readback = dict(status or {})
+                readback.setdefault("bands", source.settings.band_count)
+                readback.setdefault("width", source.settings.spatial_width)
+                inference_runtime = self._build_inference_runtime(rgb_bands, readback, selected)
 
+            self.device_ready.emit(network, device_index)
+            self.status_ready.emit("수신 대기")
+            last_reception_notice = None
             frame_count = 0
             timeout_frames = 0
             last_frame_received_at = time.monotonic()
@@ -233,6 +276,16 @@ class LumoStreamWorker(QThread):
             last_rate_log_at = rx_window_started_at
             stream_worker = StreamWorker(source, queue_maxsize=64)
             self._stream_worker = stream_worker
+            if self.plc_session is not None:
+                identity = dict(readback)
+                if hasattr(source.settings, "mirror_line"):
+                    identity.setdefault("mirror_line", source.settings.mirror_line)
+                serial = getattr(getattr(source, "camera_info", None), "serial_number", "")
+                if serial and not identity.get("serial_number"):
+                    identity["serial_number"] = serial
+                self.plc_session.bind(inference_runtime.source_shape[1], identity, stream_worker.stats)
+                log(f"[INFO] {self.plc_session.label} · {self.plc_session.calibration}",
+                    ui_message=f"[INFO] {self.plc_session.label}")
             stream_worker.start(max_frames=self.frames)
 
             def flush_preview_batch(*, force=False):
@@ -259,6 +312,8 @@ class LumoStreamWorker(QThread):
                     if stream_worker.stats.finished:
                         break
                     timeout_frames += 1
+                    if frame_count and self.plc_session is not None and self.plc_session.enabled:
+                        self.plc_session.stop("라인 수신 시간 초과")
                     idle_seconds = time.monotonic() - last_frame_received_at
                     if idle_seconds > max_idle_seconds:
                         raise RuntimeError(
@@ -280,7 +335,15 @@ class LumoStreamWorker(QThread):
 
                 frame_data = np.asarray(frame.data)
                 frame_number = int(getattr(frame, "index", frame_count))
-                timestamp_s = float(getattr(frame, "timestamp_monotonic_s", time.monotonic()))
+                timestamp_s = float(getattr(frame, "timestamp_monotonic_s", float("nan")))
+                if self.plc_session is not None:
+                    if getattr(frame, "index", None) is None:
+                        self.plc_session.stop("라인 번호 없음")
+                    # GigE stamps completed lines on the host. Lumo SDK stamps
+                    # elapsed time relative to the acquisition generator start.
+                    if gige_source is None:
+                        timestamp_s += getattr(source, "capture_clock_origin_s", float("nan"))
+                    self.plc_session.observe(frame_number, timestamp_s, last_frame_received_at)
 
                 if not self.enable_inference:
                     display_width = int(frame_data.shape[1]) if frame_data.ndim == 2 else 640
@@ -295,11 +358,17 @@ class LumoStreamWorker(QThread):
                     flush_preview_batch()
 
                 if self.enable_inference:
+                    # Inference can take many lines to produce the first image.
+                    if (frame_data.shape == inference_runtime.source_shape and
+                            (last_reception_notice is None or last_frame_received_at - last_reception_notice >= 1)):
+                        self.inference_line_received.emit()
+                        last_reception_notice = last_frame_received_at
                     self._process_live_inference_frame(
                         inference_runtime,
                         frame_data,
                         timestamp_s,
                         frame_count,
+                        frame_number=frame_number,
                     )
                 elif last_frame_received_at - last_rate_log_at >= 5.0:
                     log(
@@ -310,8 +379,12 @@ class LumoStreamWorker(QThread):
                     )
                     last_rate_log_at = last_frame_received_at
 
+            if self.enable_inference and not self._stop_requested and not stream_worker.stats.error:
+                self._finish_object_stream(inference_runtime)
             if not self.enable_inference:
                 flush_preview_batch(force=True)
+            if gige_source is not None and self._stop_requested:
+                gige_source.request_stream_stop()
             stream_worker.wait(timeout_s=2.0)
             if stream_worker.stats.error and not self._stop_requested:
                 raise RuntimeError(str(stream_worker.stats.error))
@@ -330,13 +403,20 @@ class LumoStreamWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             self.error_ready.emit(str(exc))
         finally:
+            if self.plc_session is not None:
+                self.plc_session.stop("스트리밍 종료")
             worker = self._stream_worker
             self._stream_worker = None
             if worker is not None:
                 try:
                     worker.stop(timeout_s=2.0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log(f"[ERROR] Camera stream cleanup failed: {exc}")
+            elif gige_source is not None:
+                try:
+                    gige_source.close()
+                except Exception as exc:
+                    log(f"[ERROR] GigE camera cleanup failed: {exc}")
             camera = self._camera
             self._camera = None
             if camera is not None:
@@ -346,98 +426,44 @@ class LumoStreamWorker(QThread):
                     pass
 
     def _ensure_spectral_runtime_path(self):
-        runtime_root = Path(__file__).resolve().parents[2] / "module" / "spectral_runtime_full_kit"
-        runtime_path = str(runtime_root)
-        if runtime_root.exists() and runtime_path not in sys.path:
-            sys.path.insert(0, runtime_path)
+        spectral.ensure_runtime()
 
-    def _hyperspectral_inference_config(self):
-        app_config = self.app_config if isinstance(self.app_config, dict) else {}
-        camera_config = app_config.get("camera_connection_config", {})
-        if not isinstance(camera_config, dict):
-            return {}
-        hyper_config = camera_config.get("hyperspectral", {})
-        if not isinstance(hyper_config, dict):
-            return {}
-        inference_config = hyper_config.get("inference", {})
-        return dict(inference_config) if isinstance(inference_config, dict) else {}
-
-    def _build_inference_runtime(self, rgb_bands):
-        inference_config = self._hyperspectral_inference_config()
-        if not bool(inference_config.get("enabled", False)):
-            self.inference_status_ready.emit("추론: 미사용")
-            return None
-
-        self._ensure_spectral_runtime_path()
-        from models.infer import load_model
-        from runtime.calibration import RuntimeCalibrationContext
-        from runtime_module import InferenceRuntimeParams, SpectralRuntimeModule
-
-        model_source = str(inference_config.get("model_source") or "model_file").strip().lower()
-        bundle_value = str(inference_config.get("model_bundle_path") or "").strip()
-        model_value = str(inference_config.get("model_path") or "").strip()
-        calibration_context = None
-
-        if model_source == "bundle" and bundle_value:
-            module = SpectralRuntimeModule.from_bundle(
-                Path(bundle_value),
-                app_config=self.app_config,
-                verify_bundle=False,
-            )
-            params = module.default_params()
-            if not bool(inference_config.get("use_bundle_runtime_params", False)):
-                params = InferenceRuntimeParams(calibration_context=params.calibration_context)
-            params = InferenceRuntimeParams.from_mapping(inference_config, base=params)
-            model_path = module.model_path
-            calibration_context = params.calibration_context
-        else:
-            if not model_value:
-                self.inference_status_ready.emit("추론: 모델 없음")
-                return None
-            model_path = Path(model_value).resolve()
-            input_kind = str(inference_config.get("model_input_kind") or "raw").strip().lower()
-            if input_kind not in {"raw", "reflectance", "absorbance"}:
-                input_kind = "raw"
-            reference_paths = inference_config.get("reference_paths", {})
-            reference_paths = dict(reference_paths) if isinstance(reference_paths, dict) else {}
-            if input_kind in {"reflectance", "absorbance"}:
-                dark_path = Path(str(reference_paths.get("dark_mean") or "")).resolve()
-                white_path = Path(str(reference_paths.get("white_mean") or "")).resolve()
-                dark = np.load(dark_path, allow_pickle=False).astype(np.float32, copy=False)
-                white = np.load(white_path, allow_pickle=False).astype(np.float32, copy=False)
-                calibration_context = RuntimeCalibrationContext(
-                    input_kind=input_kind,
-                    dark_reference=np.ascontiguousarray(dark),
-                    white_reference=np.ascontiguousarray(white),
-                    reference_paths={
-                        "dark_mean": str(dark_path),
-                        "white_mean": str(white_path),
-                    },
-                )
-            else:
-                calibration_context = RuntimeCalibrationContext(input_kind="raw")
-            params = InferenceRuntimeParams.from_mapping(
-                inference_config,
-                base=InferenceRuntimeParams(calibration_context=calibration_context),
-            )
-
-        model = load_model(model_path)
-        self.inference_status_ready.emit(f"추론: 준비 ({Path(model_path).name})")
+    def _build_inference_runtime(self, rgb_bands, status=None, selected=None):
+        config = self.app_config["camera_connection_config"]["hyperspectral"]
+        selected = selected or spectral.configured_model(config)
+        shape = spectral.camera_shape(config, status)
+        params = spectral.prepare(selected, config, shape, status)
+        self.inference_status_ready.emit(f"추론 준비 · {selected.kind} · {selected.bands}밴드")
+        log(f"[INFO] spectral model {selected.module.model_path.name} · {selected.description}")
+        object_stream = None
+        if selected.profile:
+            from src.module.specim_gige.object_inference import ObjectStream
+            object_stream = ObjectStream(selected, config, rgb_bands)
+            self.inference_status_ready.emit(object_stream.status())
+            log(f"[INFO] {object_stream.classifier.mode} · {selected.profile.display_name}")
         return LiveInferenceRuntime(
-            model=model,
+            object_stream=object_stream,
+            model=selected.model,
             params=params,
-            calibration_context=calibration_context,
+            calibration_context=params.calibration_context,
             rgb_bands=tuple(int(item) for item in rgb_bands),
+            source_shape=shape,
             line_buffer=[],
             timestamp_buffer=[],
+            number_buffer=[],
         )
 
-    def _process_live_inference_frame(self, runtime, frame_data, timestamp_s, frame_counter):
-        if runtime is None or runtime.model is None:
+    def _process_live_inference_frame(self, runtime, frame_data, timestamp_s, frame_counter, *, frame_number=None):
+        if np.shape(frame_data) != runtime.source_shape:
+            raise ValueError(f"추론 중 입력 크기 변경 · 예상 {runtime.source_shape}, 수신 {np.shape(frame_data)}")
+        if runtime.object_stream is not None:
+            number = frame_counter - 1 if frame_number is None else int(frame_number)
+            payload = runtime.object_stream.add(frame_data, number, float(timestamp_s))
+            self._emit_object_result(runtime.object_stream, payload)
             return
-
         runtime.line_buffer.append(np.asarray(frame_data))
         runtime.timestamp_buffer.append(float(timestamp_s))
+        runtime.number_buffer.append(frame_counter - 1 if frame_number is None else int(frame_number))
 
         window_size = max(1, int(getattr(runtime.params, "window_size", 32)))
         stride = max(1, int(getattr(runtime.params, "stride", window_size)))
@@ -452,30 +478,53 @@ class LumoStreamWorker(QThread):
                     runtime=runtime,
                     line_chunk=runtime.line_buffer[start_offset:end_offset],
                     timestamp_chunk=runtime.timestamp_buffer[start_offset:end_offset],
-                    frame_start=runtime.next_window_start,
+                    number_chunk=runtime.number_buffer[start_offset:end_offset],
                 )
                 if payload['total_objects'] != 0:
+                    counts = ", ".join(f"{name} {n}" for name, n in payload["objects_per_class"].items())
                     log(
                         "[INFO] live inference result: "
                         f"window={runtime.window_index + 1}, "
                         f"frames={payload['frame_start']}-{payload['frame_end']}, "
                         f"objects={payload['total_objects']}, "
                         f"classes={payload['objects_per_class']}, "
-                        f"boxes={payload['objects']}"
+                        f"boxes={payload['objects']}",
+                        ui_message=f"[추론] 라인 {payload['frame_start']}-{payload['frame_end']} · "
+                                   f"객체 {payload['total_objects']}개 · {counts}",
                     )
                 self.inference_ready.emit(payload)
                 self.inference_status_ready.emit(
-                    f"추론: 객체 {payload['total_objects']} / window {runtime.window_index + 1}"
+                    f"{runtime.calibration_context.input_kind} · 객체 {payload['total_objects']} · {self.plc_session.label}"
                 )
             except Exception as exc:  # noqa: BLE001
                 self.inference_status_ready.emit(f"추론 오류: {exc}")
                 log(f"[ERROR] live spectral inference failed: {exc}")
+                raise
 
             runtime.window_index += 1
             runtime.next_window_start += stride
             self._prune_inference_buffers(runtime, frame_counter)
 
-    def _build_live_inference_payload(self, *, runtime, line_chunk, timestamp_chunk, frame_start):
+    def _finish_object_stream(self, runtime):
+        if runtime.object_stream is not None:
+            self._emit_object_result(runtime.object_stream, runtime.object_stream.finish())
+
+    def _emit_object_result(self, stream, payload):
+        if payload is None or self._stop_requested:
+            return
+        payload["session_id"] = self.plc_session.id
+        for obj in payload["objects"]:
+            info = obj["classification"]
+            base = info.get("baseline_class", info["predicted_class"])
+            reason = info.get("decision_reason", info["status"])
+            if info["status"] != "classified":
+                reason = info["status"]
+            log(f"[INFO] RAW 객체 {obj['start_frame']}-{obj['end_frame']} · "
+                f"{base} → {obj['class']} · {info['score']:.3f} · {reason}")
+        self.inference_ready.emit(payload)
+        self.inference_status_ready.emit(f"{stream.status()} · {self.plc_session.label}")
+
+    def _build_live_inference_payload(self, *, runtime, line_chunk, timestamp_chunk, number_chunk):
         self._ensure_spectral_runtime_path()
         from features.bands import build_pseudo_rgb_preview
         from runtime.calibration import apply_runtime_calibration
@@ -530,8 +579,14 @@ class LumoStreamWorker(QThread):
         for item in object_result.objects:
             class_name = str(item.class_name)
             objects_per_class[class_name] = objects_per_class.get(class_name, 0) + 1
+            _, y, _, h = (int(value) for value in item.bbox_xywh)
+            middle = y + h // 2
             objects.append(
                 {
+                    "start_frame": number_chunk[y],
+                    "end_frame": number_chunk[y + h - 1],
+                    "center_frame": number_chunk[middle],
+                    "center_timestamp_monotonic_s": timestamp_chunk[middle],
                     "class": class_name,
                     "confidence": float(item.object_confidence),
                     "bbox": [int(value) for value in item.bbox_xywh],
@@ -540,8 +595,9 @@ class LumoStreamWorker(QThread):
 
         height, width = overlay.shape[:2]
         return {
-            "frame_start": int(frame_start),
-            "frame_end": int(frame_start) + int(height) - 1,
+            "session_id": self.plc_session.id,
+            "frame_start": number_chunk[0],
+            "frame_end": number_chunk[-1],
             "width": int(width),
             "height": int(height),
             "data_body": overlay.tobytes(),
@@ -589,7 +645,7 @@ class LumoStreamWorker(QThread):
                 (text_x + 3, text_y),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 text_scale,
-                color,
+                (255, 255, 255),
                 text_thickness,
                 cv2.LINE_AA,
             )
@@ -614,11 +670,20 @@ class LumoStreamWorker(QThread):
             return
         del runtime.line_buffer[:drop_count]
         del runtime.timestamp_buffer[:drop_count]
+        del runtime.number_buffer[:drop_count]
         runtime.buffer_start_index += drop_count
+
+
+class _SpectralImageView(QGraphicsView):
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fitInView(self.sceneRect(), Qt.KeepAspectRatio)
 
 
 class CameraView(QFrame):
     """카메라 뷰 위젯"""
+    reception_changed = Signal(bool)
+
     def __init__(
         self, camera_id, camera_name, camera_index,
         app, ai_manager=None,
@@ -648,8 +713,11 @@ class CameraView(QFrame):
         self.hyperspectral_display_mode = "raw"
         self.detector = None
         self.detector_frame_generator = None
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.update_frame)
+        self._stopping = False
+        self._frame_timeout = QTimer(self)
+        self._frame_timeout.setSingleShot(True)
+        self._frame_timeout.setInterval(3000)
+        self._frame_timeout.timeout.connect(self._on_frame_timeout)
 
         self.camera_thread = None
         # 카메라 동작 상태
@@ -660,14 +728,7 @@ class CameraView(QFrame):
     def _init_ui(self):
         """UI 초기화"""
         self.setObjectName("camera_view")
-        if self.is_hyperspectral:
-            self.setMinimumSize(800, 720)
-        else:
-            self.setMinimumSize(320, 720)
-        if self.is_hyperspectral:
-            self.setMinimumSize(800, 720)
-        else:
-            self.setMinimumSize(320, 720)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -678,15 +739,16 @@ class CameraView(QFrame):
         header_layout.setAlignment(Qt.AlignLeft)
 
         # 카메라 이름
-        title = QLabel(self.camera_name)
-        title.setObjectName("camera_title")
-        header_layout.addWidget(title)
+        self.camera_title = QLabel(self.camera_name)
+        self.camera_title.setObjectName("camera_title")
+        header_layout.addWidget(self.camera_title)
 
         header_layout.addSpacing(15)
 
         # 상태 표시
-        self.status = QLabel("연결됨")
+        self.status = QLabel()
         self.status.setObjectName("camera_status")
+        self._set_status("대기")
         header_layout.addWidget(self.status)
 
         layout.addLayout(header_layout)
@@ -737,7 +799,7 @@ class CameraView(QFrame):
             )
 
             scroll_area.setWidget(self.image_label)
-            scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            scroll_area.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
             layout.addWidget(scroll_area, 1)
         else:
             self.hyper_widget = HyperSpectralWidget()
@@ -750,57 +812,39 @@ class CameraView(QFrame):
 
         # 하단 정보
         info_layout = QHBoxLayout()
+        info_layout.setContentsMargins(10, 6, 10, 6)
 
         self.fps_label = QLabel("FPS: 0")
-        self.fps_label.setStyleSheet(
-            """
-            color: #989898;
-            font-size: 12px;
-            font-weight: normal;
-            margin-left: 10px;
-            margin-bottom: 25px;
-            """
-        )
+        footer_style = "color: #616161; font-size: 12px; font-weight: normal;"
+        self.fps_label.setStyleSheet(footer_style)
         info_layout.addWidget(self.fps_label)
-
-        if self.is_hyperspectral:
-            self.inference_status_label = QLabel("추론: 대기")
-            self.inference_status_label.setStyleSheet(
-                """
-                color: #989898;
-                font-size: 12px;
-                font-weight: normal;
-                margin-left: 16px;
-                margin-bottom: 25px;
-                """
-            )
-            info_layout.addWidget(self.inference_status_label)
-
         info_layout.addStretch()
 
         self.resolution = QLabel("해상도: 1920x1080")
-        self.resolution.setStyleSheet(
-            """
-            color: #989898;
-            font-size: 12px;
-            font-weight: normal;
-            margin-right: 10px;
-            margin-bottom: 25px;
-            """
-        )
+        self.resolution.setStyleSheet(footer_style)
         info_layout.addWidget(self.resolution)
 
         layout.addLayout(info_layout)
+
+        if self.is_hyperspectral:
+            self.inference_status_label = QLabel("추론: 대기")
+            self.inference_status_label.setStyleSheet("color: #333333; font-size: 14px; font-weight: 500;")
+            self.inference_status_label.setContentsMargins(10, 0, 10, 6)
+            self.inference_status_label.setWordWrap(True)
+            layout.addWidget(self.inference_status_label)
 
     def _create_hyperspectral_graphics_view(self):
         scene = QGraphicsScene(0, 0, 640, 480, self)
         img_item = QGraphicsPixmapItem()
         scene.addItem(img_item)
 
-        view = QGraphicsView(scene, self)
+        view = _SpectralImageView(scene, self)
+        # Avoid a resize loop when fitInView changes the image scale.
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         view.setObjectName("camera_frame")
         view.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         return scene, img_item, view
 
     def set_hyperspectral_display_mode(self, mode):
@@ -831,10 +875,11 @@ class CameraView(QFrame):
         try:
             log(f"{self.camera_name} 시작 (인덱스: {self.camera_index})")
 
-            # 하이퍼스펙트럴은 CommManager 스트림으로만 수신한다.
+            # Starting a worker only means that the view is accepting frames.
+            self._stopping = False
+            self.is_running = True
+            self._set_status("수신 대기", "#a76700")
             if self.is_hyperspectral:
-                self.is_running = True
-                self.update_status(True)
                 log(f"{self.camera_name} 시작 완료 (CommManager 수신 대기)")
                 return
             
@@ -858,25 +903,27 @@ class CameraView(QFrame):
             # 시그널 연결
             self.camera_thread.frame_ready.connect(self.update_frame)
             self.camera_thread.error_occurred.connect(self.on_error)
-
-            # 스레드 시작
+            self.camera_thread.finished.connect(self._on_camera_finished)
             self.camera_thread.start()
-
-            self.is_running = True
-            self.update_status(True)
             log(f"{self.camera_name} 시작 완료")
 
         except Exception as e:
-            log(f"카메라 시작 오류: {e}")
+            log(f"[ERROR] 카메라 시작 오류: {e}")
             traceback.print_exc()
             self.is_running = False
-            self.update_status(False)
+            self._set_status("오류", "#d14038")
 
-    def stop_camera(self):
+    def begin_stop(self):
+        self._stopping = True
+        self._frame_timeout.stop()
+        self._set_status("정지 중", "#a76700")
+
+    def stop_camera(self, *, failed=False):
         """카메라 정지"""
         if not self.is_running:
             return
 
+        self.begin_stop()
         try:
             log(f"{self.camera_name} 정지 중...")
 
@@ -917,15 +964,21 @@ class CameraView(QFrame):
                 self.image_label.setText("카메라 대기 중...")
                 self.image_label.setPixmap(QPixmap())
 
-            self.is_running = False
-            self.update_status(False)
             log(f"{self.camera_name} 정지 완료")
-
         except Exception as e:
-            log(f"카메라 정지 오류: {e}")
+            failed = True
+            log(f"[ERROR] 카메라 정지 오류: {e}")
+        finally:
+            self.is_running = False
+            if failed:
+                self._set_status("오류", "#d14038")
+            else:
+                self._set_status("정지")
 
     def update_frame(self, frame):
         """프레임 업데이트 (시그널로 호출됨)"""
+        if not self._accept_rgb_event():
+            return
         try:
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB) 
             if not self.is_hyperspectral:
@@ -963,6 +1016,7 @@ class CameraView(QFrame):
                     )
                     self.hyper_widget.img_item.setPixmap(scaled_pixmap)
 
+            self.note_frame()
             if self.camera_thread:
                 fps = self.camera_thread.current_fps
                 self.fps_label.setText(f"FPS: {fps}")
@@ -999,25 +1053,45 @@ class CameraView(QFrame):
         else:
             self.fps_label.setText(f"RX: {rx_fps:.1f} fps | UI: {ui_fps:.1f} fps")
 
-    def update_status(self, connected):
-        """상태 업데이트"""
-        if connected:
-            self.status.setText("연결됨")
-            self.status.setStyleSheet("color: #3fb950; font-size: 12px; font-weight: bold;")
-        else:
-            self.status.setText("연결 끊김")
-            self.status.setStyleSheet("color: #f85149; font-size: 12px; font-weight: bold;")
+    def _set_status(self, text, color="#66727f"):
+        self.status.setText(text)
+        self.status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: bold;")
 
-    def on_error(self, error_msg):  
-        """에러 처리"""
-        log(f"{self.camera_name} 오류: {error_msg}")
-        if self.is_hyperspectral:
-            if self.hyper_widget and self.hyper_widget.img_item:
-                self.hyper_widget.img_item.setPixmap(QPixmap())
-        else:
-            self.image_label.setText(f"오류:\n{error_msg}")
+    def note_frame(self):
+        if not self.is_running or self._stopping:
+            return
+        if not self._frame_timeout.isActive():
+            self._set_status("연결됨", "#168560")
+            self.reception_changed.emit(True)
+        self._frame_timeout.start()
+
+    def _on_frame_timeout(self):
+        if self.is_running and not self._stopping:
+            self._frame_timeout.stop()
+            self._set_status("수신 지연", "#a76700")
+            self.reception_changed.emit(False)
+
+    def _accept_rgb_event(self):
+        # A queued frame or error from the previous thread may arrive after a restart.
+        sender = self.sender()
+        return self.is_running and not self._stopping and (sender is None or sender is self.camera_thread)
+
+    def _on_camera_finished(self):
+        if not self._accept_rgb_event():
+            return
+        self._frame_timeout.stop()
         self.is_running = False
-        self.update_status(False)
+        self._set_status("연결 끊김", "#d14038")
+        log(f"[WARNING] {self.camera_name} 영상 수신 종료")
+
+    def on_error(self, error_msg):
+        if not self._accept_rgb_event():
+            return
+        log(f"[ERROR] {self.camera_name} 오류: {error_msg}")
+        self._frame_timeout.stop()
+        self.image_label.setText(f"오류:\n{error_msg}")
+        self.is_running = False
+        self._set_status("오류", "#d14038")
 
     def process_hyperspectral_line(self, info):
         """라인 데이터 처리"""
@@ -1065,6 +1139,7 @@ class CameraView(QFrame):
                 self._refresh_hyperspectral_fps_label()
                 return
 
+            self.note_frame()
             self.img_data.skipped_display_frames = skipped_frames
             self.update_hyperspectral_image()
             self.update_hyperspectral_overlay()
@@ -1084,6 +1159,8 @@ class CameraView(QFrame):
 
         try:
             line_array = np.frombuffer(line_data, dtype=np.uint8)
+            if not line_array.size:
+                return False
             if len(line_array) == line_width:
                 # Grayscale line_width 픽셀
                 # 색상 반전 (검정↔흰색) + 밝기 증폭
@@ -1149,11 +1226,16 @@ class CameraView(QFrame):
                 return
 
             image = frame_array.reshape(height, width, 3)
+            # Final object boxes can cover several already displayed 8-line batches.
+            replace = min(len(self.img_data.inference_buffer), int(info.get("replace_rows", 0)))
+            for _ in range(replace):
+                self.img_data.inference_buffer.pop()
+            self.note_frame()
             for row in image:
                 self.img_data.inference_buffer.append(np.ascontiguousarray(row))
 
             current_time = time.time()
-            if current_time - self.img_data.inference_last_update_time >= self.img_data.update_interval:
+            if replace or current_time - self.img_data.inference_last_update_time >= self.img_data.update_interval:
                 self.update_hyperspectral_inference_image()
                 self.img_data.inference_last_update_time = current_time
         except Exception as e:
@@ -1178,7 +1260,7 @@ class CameraView(QFrame):
             # 라인이 480개 미만이면 위쪽을 검은색으로 채움
             if len(img_data) < self.img_data.max_lines:
                 padding = np.zeros(
-                    (self.img_data.max_lines - len(img_data), 640, 3),
+                    (self.img_data.max_lines - len(img_data), img_data.shape[1], 3),
                     dtype=np.uint8
                 )
                 img_data = np.vstack([padding, img_data])
@@ -1382,22 +1464,16 @@ class MonitoringPage(QWidget):
         scroll_content.setMaximumWidth(1610)
 
         scroll_layout = QVBoxLayout(scroll_content)
-        scroll_layout.setAlignment(Qt.AlignTop) 
-        scroll_layout.setSpacing(0)
-        scroll_layout.setContentsMargins(0, 0, 0, 0)
-
-        scroll_layout.addSpacing(25)
+        scroll_layout.setSpacing(8)
+        scroll_layout.setContentsMargins(0, 8, 0, 4)
 
         # 상단: 제어 패널
         self._create_control_panel(scroll_layout)
 
-        scroll_layout.addSpacing(30)
-
         camera_layout = QHBoxLayout()
         camera_layout.setSpacing(12)
-        camera_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)
 
-        # 왼쪽: Specim FX17
+        # 왼쪽: Specim FX
         self._create_hyperspectral_camera(camera_layout)
 
         # 가운데: RGB 카메라
@@ -1406,9 +1482,11 @@ class MonitoringPage(QWidget):
         # 오른쪽: 실시간 분류 통계
         self._create_statistics_panel(camera_layout)
 
-        scroll_layout.addLayout(camera_layout)
-
-        scroll_layout.addSpacing(30)
+        # 초분광, RGB, 통계 폭 비율을 유지하고 제어부 아래의 남은 높이를 사용한다.
+        camera_layout.setStretch(0, 2)
+        camera_layout.setStretch(1, 1)
+        camera_layout.setStretch(2, 1)
+        scroll_layout.addLayout(camera_layout, 10)
 
         scroll.setWidget(scroll_content)
         main_layout.addWidget(scroll)
@@ -1438,43 +1516,45 @@ class MonitoringPage(QWidget):
 
         parent_layout.addLayout(title_layout)
 
+    @staticmethod
+    def _add_control_button(layout, button, width, height, stretch=1):
+        button.setMinimumHeight(40)
+        button.setMaximumSize(width, height)
+        button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout.addWidget(button, stretch)
+
     def _create_control_panel(self, parent_layout):
         """제어 패널"""
         control_box = QFrame()
         control_box.setObjectName("control_box")
         layout = QHBoxLayout(control_box)
-        layout.setSpacing(15)
-        layout.setContentsMargins(30, 30, 30, 30)
+        control_box.setMaximumHeight(122)
+        layout.setSpacing(8)
+        layout.setContentsMargins(12, 6, 12, 6)
 
         # 전체 시작/정지
         self.start_all_btn = QPushButton("전체 시작")
         self.start_all_btn.setObjectName("control_btn_start")
-        self.start_all_btn.setFixedSize(199, 60)
         self.start_all_btn.clicked.connect(self.on_start_all)
-        layout.addWidget(self.start_all_btn)
+        self._add_control_button(layout, self.start_all_btn, 199, 60, 2)
 
         self.stop_all_btn = QPushButton("전체 정지")
         self.stop_all_btn.setObjectName("control_btn_stop")
-        self.stop_all_btn.setFixedSize(199, 60)
         self.stop_all_btn.clicked.connect(self.on_stop_all)
-        layout.addWidget(self.stop_all_btn)
+        self._add_control_button(layout, self.stop_all_btn, 199, 60, 2)
 
         # 녹화
         self.record_btn = QPushButton("녹화 시작")
         self.record_btn.setObjectName("control_btn_record")
         self.record_btn.setCheckable(True)
-        self.record_btn.setFixedSize(199, 60)
         self.record_btn.clicked.connect(self.on_record)
-        layout.addWidget(self.record_btn)
+        self._add_control_button(layout, self.record_btn, 199, 60, 2)
 
         # 스냅샷
         self.snapshot_btn = QPushButton("스냅샷")
         self.snapshot_btn.setObjectName("control_btn_snapshot")
-        self.snapshot_btn.setFixedSize(199, 60)
         self.snapshot_btn.clicked.connect(self.on_snapshot)
-        layout.addWidget(self.snapshot_btn)
-
-        layout.addSpacing(15)
+        self._add_control_button(layout, self.snapshot_btn, 199, 60, 2)
 
         # 해상도 선택
         res_title = QLabel("해상도:")
@@ -1489,9 +1569,10 @@ class MonitoringPage(QWidget):
 
         self.resolution_combo = QComboBox()
         self.resolution_combo.setObjectName("combo_box")
-        self.resolution_combo.setFixedSize(220, 40)
+        self.resolution_combo.setFixedHeight(40)
+        self.resolution_combo.setMaximumWidth(220)
         self.resolution_combo.addItems(["1920x1080", "1280x720", "640x480"])
-        layout.addWidget(self.resolution_combo)
+        layout.addWidget(self.resolution_combo, 2)
 
         # 배출 순서 제어
         layout.addWidget(QLabel("배출 순서 제어:"))
@@ -1501,17 +1582,19 @@ class MonitoringPage(QWidget):
         self.sequence_edit = QLineEdit(f"{_prev}")
         _rx = QRegularExpression("^[1-3]*$")
         self.sequence_edit.setValidator(QRegularExpressionValidator(_rx, layout))
-        self.sequence_edit.setPlaceholderText("1 ~ 3 의 값을 연속 입력 가능")
+        self.sequence_edit.setPlaceholderText("예: 123")
+        self.sequence_edit.setToolTip("1 ~ 3 의 값을 연속 입력 가능")
         self.sequence_edit.setObjectName("input_field")
         self.sequence_edit.setMaximumWidth(300)
         self.sequence_edit.setAlignment(Qt.AlignLeft)
         self.sequence_edit.returnPressed.connect(self._on_set_sequence)
-        layout.addWidget(self.sequence_edit)
+        layout.addWidget(self.sequence_edit, 2)
 
         sequence_set_btn = QPushButton("설정")
         sequence_set_btn.setObjectName("setting_btn")
-        sequence_set_btn.setMinimumHeight(60)
-        sequence_set_btn.setMinimumWidth(60)
+        sequence_set_btn.setMinimumSize(60, 40)
+        sequence_set_btn.setMaximumHeight(60)
+        sequence_set_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         sequence_set_btn.clicked.connect(self._on_set_sequence)
         layout.addWidget(sequence_set_btn)
 
@@ -1519,14 +1602,13 @@ class MonitoringPage(QWidget):
         self.toggle_btn.setObjectName("toggle_btn")
         self.toggle_btn.setCheckable(True)
         self.toggle_btn.setChecked(False)
-        self.toggle_btn.setMinimumHeight(60)
-        self.toggle_btn.setMinimumWidth(60)
+        self.toggle_btn.setMinimumSize(60, 40)
+        self.toggle_btn.setMaximumHeight(60)
+        self.toggle_btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         self.toggle_btn.clicked.connect(lambda checked: self._on_use_sequence(checked))
         layout.addWidget(self.toggle_btn)
 
-        layout.addStretch()
-
-        parent_layout.addWidget(control_box)
+        parent_layout.addWidget(control_box, 2)
         self._create_hyperspectral_control_panel(parent_layout)
 
     def _create_hyperspectral_control_panel(self, parent_layout):
@@ -1534,8 +1616,9 @@ class MonitoringPage(QWidget):
         control_box = QFrame()
         control_box.setObjectName("control_box")
         layout = QHBoxLayout(control_box)
-        layout.setSpacing(15)
-        layout.setContentsMargins(30, 18, 30, 18)
+        control_box.setMaximumHeight(88)
+        layout.setSpacing(8)
+        layout.setContentsMargins(12, 6, 12, 6)
 
         title = QLabel("초분광 연결")
         title.setObjectName("camera_title")
@@ -1543,47 +1626,57 @@ class MonitoringPage(QWidget):
 
         self.lumo_status_label = QLabel("상태: 확인 중")
         self.lumo_status_label.setObjectName("camera_status")
-        self.lumo_status_label.setMinimumWidth(170)
-        layout.addWidget(self.lumo_status_label)
+        self.lumo_status_label.setMaximumWidth(170)
+        layout.addWidget(self.lumo_status_label, 1)
 
         self.lumo_ip_label = QLabel("IP: -")
         self.lumo_ip_label.setObjectName("camera_status")
-        self.lumo_ip_label.setMinimumWidth(180)
-        layout.addWidget(self.lumo_ip_label)
+        self.lumo_ip_label.setMaximumWidth(180)
+        layout.addWidget(self.lumo_ip_label, 1)
 
         self.lumo_device_label = QLabel("Device: -")
         self.lumo_device_label.setObjectName("camera_status")
-        self.lumo_device_label.setMinimumWidth(120)
-        layout.addWidget(self.lumo_device_label)
+        self.lumo_device_label.setMaximumWidth(120)
+        layout.addWidget(self.lumo_device_label, 1)
 
         self.lumo_check_btn = QPushButton("장치 확인")
         self.lumo_check_btn.setObjectName("setting_btn")
-        self.lumo_check_btn.setFixedSize(140, 50)
         self.lumo_check_btn.clicked.connect(self.on_lumo_check_now)
-        layout.addWidget(self.lumo_check_btn)
+        self._add_control_button(layout, self.lumo_check_btn, 140, 50)
 
         self.lumo_connect_btn = QPushButton("스트리밍 시작")
         self.lumo_connect_btn.setObjectName("control_btn_start")
-        self.lumo_connect_btn.setFixedSize(140, 50)
         self.lumo_connect_btn.clicked.connect(self.on_lumo_connect)
-        layout.addWidget(self.lumo_connect_btn)
+        self._add_control_button(layout, self.lumo_connect_btn, 140, 50)
 
         self.lumo_inference_btn = QPushButton("추론 스트리밍")
         self.lumo_inference_btn.setObjectName("control_btn_start")
-        self.lumo_inference_btn.setFixedSize(140, 50)
         self.lumo_inference_btn.clicked.connect(self.on_lumo_inference_connect)
-        layout.addWidget(self.lumo_inference_btn)
+        self._add_control_button(layout, self.lumo_inference_btn, 140, 50)
 
         self.lumo_stop_scan_btn = QPushButton("스트리밍 정지")
         self.lumo_stop_scan_btn.setObjectName("control_btn_stop")
-        self.lumo_stop_scan_btn.setFixedSize(140, 50)
         self.lumo_stop_scan_btn.setEnabled(False)
         self.lumo_stop_scan_btn.clicked.connect(self.on_lumo_stop_scan)
-        layout.addWidget(self.lumo_stop_scan_btn)
+        self._add_control_button(layout, self.lumo_stop_scan_btn, 140, 50)
 
         layout.addStretch()
-        parent_layout.addSpacing(12)
-        parent_layout.addWidget(control_box)
+        parent_layout.addWidget(control_box, 1)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.hyper_camera and not self._is_lumo_worker_running():
+            self._refresh_camera_title()
+
+    def _refresh_camera_title(self):
+        title = "Specim FX17"
+        if self._is_lumo_runtime_mode():
+            hyper = self.app.config["camera_connection_config"]["hyperspectral"]
+            model = "FX10+" if hyper.get("camera_model") == "fx10plus" else "FX17e"
+            backend = "GigE Vision" if hyper.get("camera_backend") == "gige" else "Lumo SDK"
+            title = f"Specim {model} · {backend}"
+        self.hyper_camera.camera_name = title
+        self.hyper_camera.camera_title.setText(title)
 
     def _is_lumo_runtime_mode(self):
         app_config = getattr(self.app, "config", {}) or {}
@@ -1610,12 +1703,29 @@ class MonitoringPage(QWidget):
         self.lumo_status_worker.finished.connect(self.lumo_status_worker.deleteLater)
         self.lumo_status_worker.start()
 
+    def _show_stream_device(self, network, device_index):
+        ip = network.get("ip_address") if isinstance(network, dict) else None
+        self.lumo_ip_label.setText(f"IP: {ip or '-'}")
+        self.lumo_device_label.setText(f"Device: {device_index if device_index is not None else '-'}")
+
+    def _on_hyper_reception(self, receiving):
+        if self._lumo_shutting_down or self.lumo_scan_worker is None:
+            return
+        if receiving:
+            self._set_lumo_status_text("상태: 스트리밍 중", "#168560")
+            log(f"[INFO] {self.hyper_camera.camera_name} 영상 수신 중")
+        else:
+            self._set_lumo_status_text("상태: 수신 지연", "#d29922")
+            log(f"[WARNING] {self.hyper_camera.camera_name} 영상 수신 지연")
+
     def on_lumo_check_now(self):
+        if self.lumo_scan_worker is not None:
+            return
         self._set_lumo_status_text("상태: 확인 중", "#d29922")
         self._run_lumo_status_check_once()
 
     def on_lumo_status_ready(self, payload):
-        if self._lumo_shutting_down:
+        if self._lumo_shutting_down or self.lumo_scan_worker is not None:
             return
         network = payload.get("network") if isinstance(payload, dict) else None
         devices = payload.get("devices", []) if isinstance(payload, dict) else []
@@ -1624,7 +1734,9 @@ class MonitoringPage(QWidget):
         manual_ip = str(payload.get("manual_ip") or "").strip() if isinstance(payload, dict) else ""
         device_found = device_index is not None
 
-        if network and device_found:
+        if payload.get("camera_backend") == "gige" and device_found:
+            self._set_lumo_status_text("상태: GigE 검색됨", "#3fb950")
+        elif network and device_found:
             self._set_lumo_status_text("상태: 장치 확인됨", "#3fb950")
         elif manual_ip:
             self._set_lumo_status_text("상태: 수동 IP 사용", "#d29922")
@@ -1635,22 +1747,19 @@ class MonitoringPage(QWidget):
         else:
             self._set_lumo_status_text("상태: 미확인", "#f85149")
 
-        ip_text = str(network.get("ip_address")) if isinstance(network, dict) else (manual_ip or "-")
-        self.lumo_ip_label.setText(f"IP: {ip_text}")
-        self.lumo_device_label.setText(f"Device: {device_index if device_index is not None else '-'}")
-        scan_running = self.lumo_scan_worker is not None and self.lumo_scan_worker.isRunning()
-        if not scan_running:
-            can_start = connected
-            self.lumo_connect_btn.setEnabled(can_start)
-            self.lumo_inference_btn.setEnabled(can_start)
+        self._show_stream_device(network or {"ip_address": manual_ip}, device_index)
+        self.lumo_connect_btn.setEnabled(connected)
+        self.lumo_inference_btn.setEnabled(connected)
+        self._refresh_camera_title()
         log(
             "[INFO] Lumo status: "
             f"network={network}, device_index={device_index}, devices={len(devices) if isinstance(devices, list) else 0}"
         )
 
     def on_lumo_status_error(self, message):
-        if self._lumo_shutting_down:
+        if self._lumo_shutting_down or self.lumo_scan_worker is not None:
             return
+        self._show_stream_device(None, None)
         self._set_lumo_status_text("상태: 확인 실패", "#f85149")
         self.lumo_connect_btn.setEnabled(False)
         self.lumo_inference_btn.setEnabled(False)
@@ -1692,13 +1801,16 @@ class MonitoringPage(QWidget):
     def _start_lumo_scan_worker(self, *, frames=None, enable_inference=False):
         if self._lumo_shutting_down:
             return False
-        if self.lumo_scan_worker is not None and self.lumo_scan_worker.isRunning():
+        if self.lumo_scan_worker is not None:
             return False
         if self.hyper_camera:
+            self._refresh_camera_title()
             self.hyper_camera.set_hyperspectral_display_mode("inference" if enable_inference else "raw")
             self.hyper_camera.start_camera()
         self.lumo_connect_btn.setEnabled(False)
         self.lumo_inference_btn.setEnabled(False)
+        self.lumo_check_btn.setEnabled(False)
+        self._show_stream_device(None, None)
         self.lumo_stop_scan_btn.setEnabled(True)
         self.lumo_stop_scan_btn.setText("스트리밍 정지")
         self._set_lumo_status_text("상태: 스트리밍 준비", "#d29922")
@@ -1713,14 +1825,20 @@ class MonitoringPage(QWidget):
             enable_inference=enable_inference,
         )
         self.lumo_scan_worker.status_ready.connect(self.on_lumo_scan_status)
+        self.lumo_scan_worker.device_ready.connect(self._show_stream_device)
         self.lumo_scan_worker.line_ready.connect(self.on_lumo_scan_line)
         self.lumo_scan_worker.line_batch_ready.connect(self.on_lumo_scan_line_batch)
+        self.lumo_scan_worker.inference_line_received.connect(self.hyper_camera.note_frame)
         self.lumo_scan_worker.inference_ready.connect(self.on_lumo_inference_frame)
         self.lumo_scan_worker.inference_status_ready.connect(self.on_lumo_inference_status)
         self.lumo_scan_worker.scan_finished.connect(self.on_lumo_scan_finished)
         self.lumo_scan_worker.error_ready.connect(self.on_lumo_scan_error)
         self.lumo_scan_worker.finished.connect(self._on_lumo_scan_worker_finished)
         self.lumo_scan_worker.finished.connect(self.lumo_scan_worker.deleteLater)
+        manager = getattr(getattr(self.app, "managers", None), "comm_manager", None)
+        begin_session = getattr(manager, "begin_spectral_session", None)
+        if enable_inference and callable(begin_session):
+            begin_session(self.lumo_scan_worker.plc_session)
         self.lumo_scan_worker.start()
         return True
 
@@ -1736,17 +1854,18 @@ class MonitoringPage(QWidget):
         worker = self.lumo_scan_worker
         is_inference = bool(getattr(worker, "enable_inference", False))
         if worker is not None and worker.isRunning():
-            worker.stop()
+            self.hyper_camera.begin_stop()
             self._set_lumo_status_text("상태: 정지 중", "#d29922")
+            worker.stop()
         self.lumo_stop_scan_btn.setEnabled(False)
         if is_inference:
             self._disable_lumo_inference_monitoring_gate()
 
     def on_lumo_scan_status(self, message):
-        if self._lumo_shutting_down:
+        if self._lumo_shutting_down or getattr(self.lumo_scan_worker, "_stop_requested", False):
             return
         self._set_lumo_status_text(f"상태: {message}", "#d29922")
-        log(f"[INFO] Lumo stream: {message}")
+        log(f"[INFO] 초분광 · {message}")
 
     def on_lumo_scan_line(self, info):
         if self._lumo_shutting_down:
@@ -1776,6 +1895,13 @@ class MonitoringPage(QWidget):
             )
             return
 
+        is_object = info.get("inference_mode") == "foreground_first"
+        if is_object:
+            worker = self.lumo_scan_worker
+            if (worker is None or worker._stop_requested or not worker.plc_session
+                    or worker.plc_session.id != info.get("session_id")):
+                return
+
         try:
             self.hyper_camera.process_hyperspectral_inference(info)
         except Exception as exc:
@@ -1783,6 +1909,15 @@ class MonitoringPage(QWidget):
 
         managers = getattr(self.app, "managers", None)
         comm_manager = getattr(managers, "comm_manager", None)
+        if is_object:
+            for obj in info["objects"]:
+                self._increment_count("Others" if obj["class"] == "Unknown" else obj["class"])
+            # Keep the object preview independent from PLC routing. Empty preview
+            # batches must not advance the PLC window before a long object closes.
+            accepted = [o for o in info["objects"] if o["classification"]["status"] == "classified"]
+            if not accepted:
+                return
+            info = dict(info, objects=accepted, total_objects=len(accepted))
         processor = getattr(comm_manager, "process_lumo_inference_payload", None)
         if callable(processor):
             try:
@@ -1806,7 +1941,7 @@ class MonitoringPage(QWidget):
             return
         self._disable_lumo_inference_monitoring_gate()
         stopped = bool(payload.get("stopped")) if isinstance(payload, dict) else False
-        self._set_lumo_status_text("상태: 스트리밍 정지" if stopped else "상태: 스트리밍 종료", "#3fb950")
+        self._set_lumo_status_text("상태: 스트리밍 정지" if stopped else "상태: 스트리밍 종료", "#66727f")
         if self.hyper_camera and self.hyper_camera.is_running:
             self.hyper_camera.stop_camera()
         self.lumo_connect_btn.setEnabled(True)
@@ -1816,17 +1951,17 @@ class MonitoringPage(QWidget):
         if self.hyper_camera and self.hyper_camera.inference_status_label:
             self.hyper_camera.inference_status_label.setText("추론: 정지" if stopped else "추론: 종료")
         if isinstance(payload, dict):
+            stats = payload.get("stream_stats") or {}
             log(
                 "[INFO] Lumo stream finished: "
                 f"frames={payload.get('frame_count')}, "
                 f"timeouts={payload.get('timeout_frames')}, "
-                f"stats={payload.get('stream_stats')}"
+                f"stats={payload.get('stream_stats')}",
+                ui_message=f"[INFO] 초분광 스트리밍 종료 · {payload.get('frame_count', 0)}라인 · "
+                           f"수신 시간 초과 {payload.get('timeout_frames', 0)}회 · "
+                           f"버퍼 누락 {stats.get('dropped_frames', 0)}라인",
             )
-            network = payload.get("network")
-            device_index = payload.get("device_index")
-            ip_text = str(network.get("ip_address")) if isinstance(network, dict) else "-"
-            self.lumo_ip_label.setText(f"IP: {ip_text}")
-            self.lumo_device_label.setText(f"Device: {device_index if device_index is not None else '-'}")
+            self._show_stream_device(payload.get("network"), payload.get("device_index"))
 
     def on_lumo_scan_error(self, message):
         if self._lumo_shutting_down:
@@ -1834,14 +1969,15 @@ class MonitoringPage(QWidget):
         self._disable_lumo_inference_monitoring_gate()
         self._set_lumo_status_text("상태: 스트리밍 실패", "#f85149")
         if self.hyper_camera and self.hyper_camera.is_running:
-            self.hyper_camera.stop_camera()
+            self.hyper_camera.stop_camera(failed=True)
         self.lumo_connect_btn.setEnabled(True)
         self.lumo_inference_btn.setEnabled(True)
         self.lumo_stop_scan_btn.setEnabled(False)
         self.lumo_stop_scan_btn.setText("스트리밍 정지")
         if self.hyper_camera and self.hyper_camera.inference_status_label:
             self.hyper_camera.inference_status_label.setText("추론: 중단")
-        log(f"[ERROR] Lumo stream failed: {message}")
+        log(f"[ERROR] Lumo stream failed: {message}",
+            ui_message=f"[ERROR] 초분광 스트리밍 실패 · {message}")
         title = "초분광 스트리밍"
         self.app.on_popup("warning", title, f"{title} 실패: {message}")
 
@@ -1849,15 +1985,22 @@ class MonitoringPage(QWidget):
         self.lumo_status_worker = None
 
     def _on_lumo_scan_worker_finished(self):
-        self._disable_lumo_inference_monitoring_gate()
-        self.lumo_scan_worker = None
+        worker = self.sender()
+        session = getattr(worker, "plc_session", None)
+        manager = getattr(getattr(self.app, "managers", None), "comm_manager", None)
+        finish_session = getattr(manager, "end_spectral_session", None)
+        if session is not None and callable(finish_session):
+            finish_session(session)
+        if worker is self.lumo_scan_worker:
+            self.lumo_check_btn.setEnabled(True)
+            self._disable_lumo_inference_monitoring_gate()
+            self.lumo_scan_worker = None
 
     def _create_rgb_cameras(self, parent_layout):
         """RGB 카메라 그리드"""
         rgb_layout = QVBoxLayout()
         rgb_layout.setContentsMargins(0, 0, 0, 0)
         rgb_layout.setSpacing(10)
-        rgb_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)
 
         # rgb_layout.setMinimumHeight(0, 800)
         # rgb_layout.setStretch(0, 1)
@@ -1881,12 +2024,10 @@ class MonitoringPage(QWidget):
                 app=self.app,
                 ai_manager=self.ai_manager
             )
-            cam.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             rgb_layout.addWidget(cam)
             self.rgb_cameras.append(cam)
 
         parent_layout.addLayout(rgb_layout)
-        parent_layout.setAlignment(rgb_layout, Qt.AlignLeft | Qt.AlignTop)
 
     def _create_statistics_box(self, legend_info_list):
         if not self.stats_frame:
@@ -1895,6 +2036,8 @@ class MonitoringPage(QWidget):
         clear_layout(old_layout)
         
         stats_frame_layout = QVBoxLayout()
+        stats_frame_layout.setContentsMargins(8, 3, 8, 3)
+        stats_frame_layout.setSpacing(0)
 
         # 플라스틱 종류별 카운트
         self.plastic_counts = {}
@@ -1930,9 +2073,7 @@ class MonitoringPage(QWidget):
             self.plastic_counts[name] = count
             count_layout.addWidget(count)
 
-            stats_frame_layout.addLayout(count_layout)
-
-        stats_frame_layout.addSpacing(10)
+            stats_frame_layout.addLayout(count_layout, 1)
 
         # 총 처리량
         total_layout = QHBoxLayout()
@@ -1958,16 +2099,16 @@ class MonitoringPage(QWidget):
         )
         total_layout.addWidget(self.total_count)
 
-        stats_frame_layout.addLayout(total_layout)
-
-        stats_frame_layout.addSpacing(15)
+        stats_frame_layout.addLayout(total_layout, 1)
 
         # 리셋 버튼
         reset_btn = QPushButton("카운터 리셋")
         reset_btn.setObjectName("reset_btn")
-        reset_btn.setFixedHeight(60)
+        reset_btn.setMinimumHeight(40)
+        reset_btn.setMaximumHeight(60)
+        reset_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         reset_btn.clicked.connect(self.on_reset_counter)
-        stats_frame_layout.addWidget(reset_btn)
+        stats_frame_layout.addWidget(reset_btn, 2)
 
         self.stats_frame.setLayout(stats_frame_layout)
 
@@ -1990,16 +2131,10 @@ class MonitoringPage(QWidget):
 
         self.stats_frame = QFrame()
         self.stats_frame.setObjectName("stats_frame")
-        # self.stats_frame.setFixedSize(415, 422)
-        self.stats_frame.setMinimumSize(400, 400)   # setFixedSixe(415, 422)에서 수정
-
-        self.stats_frame.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored) # 수정부분 - 축소 제한 해제
-
-        stats_layout.addWidget(self.stats_frame)
+        stats_layout.addWidget(self.stats_frame, 1)
         self._create_statistics_box(DEFAULT_PLASTIC_LEGEND_INFO)
 
         parent_layout.addLayout(stats_layout)
-        parent_layout.setAlignment(stats_layout, Qt.AlignLeft | Qt.AlignTop)
 
     def _create_hyperspectral_camera(self, parent_layout):
         """초분광 카메라"""
@@ -2008,15 +2143,13 @@ class MonitoringPage(QWidget):
         hyper_layout.setSpacing(0)
         self.hyper_camera = CameraView(
             "hyperspectral",
-            "Specim FX17",
+            "Specim FX",
             camera_index=0,
             app=self.app,
             ai_manager=None,
             is_hyperspectral=True
         )
-        self.hyper_camera.setFixedSize(800, 720)
-        self.hyper_camera.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-
+        self.hyper_camera.reception_changed.connect(self._on_hyper_reception)
         hyper_layout.addWidget(self.hyper_camera)
 
         parent_layout.addLayout(hyper_layout)
@@ -2070,22 +2203,25 @@ class MonitoringPage(QWidget):
             payload["classification"] = classification
             self.hyper_camera.img_data.overlay_info.append(payload)
 
-            count_label = self.plastic_counts.get(classification)
-            if count_label is None and classification in {"HDPE", "LDPE"}:
-                count_label = self.plastic_counts.get("PE")
-            if count_label is None:
-                self._log_lumo_plc_ui_skip(
-                    f"missing_counter:{classification}",
-                    f"[WARNING] classification counter unavailable: {classification}",
-                    interval_s=5.0,
-                )
-            else:
-                cur_count = int(count_label.text())
-                count_label.setText(f"{cur_count+1}")
+            self._increment_count(classification)
 
-            if self.total_count is not None:
-                total_count = int(self.total_count.text())
-                self.total_count.setText(f"{total_count+1}")
+    def _increment_count(self, classification):
+        count_label = self.plastic_counts.get(classification)
+        if count_label is None and classification in {"HDPE", "LDPE"}:
+            count_label = self.plastic_counts.get("PE")
+        if count_label is None:
+            self._log_lumo_plc_ui_skip(
+                f"missing_counter:{classification}",
+                f"[WARNING] classification counter unavailable: {classification}",
+                interval_s=5.0,
+            )
+        else:
+            cur_count = int(count_label.text())
+            count_label.setText(f"{cur_count+1}")
+
+        if self.total_count is not None:
+            total_count = int(self.total_count.text())
+            self.total_count.setText(f"{total_count+1}")
 
     # def update_cameras(self):
     #     """카메라 프레임 업데이트"""
@@ -2261,7 +2397,7 @@ class MonitoringPage(QWidget):
                 background-color: #FAFAFA;
                 border: 1px solid #E2E2E2;
                 border-radius: 7px;
-                padding: 15px;
+                padding: 6px;
             }
 
             #combo_box {

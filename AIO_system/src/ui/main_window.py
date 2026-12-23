@@ -93,7 +93,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("위드위 플라스틱 선별 시스템")
         self.setGeometry(0, 0, 1920, 1080)
         # self.setFixedSize(1920, 1080)
-        self.setMinimumSize(1280, 720)
+        # Leave room for the Windows title bar and taskbar on 1280 × 720 displays.
+        self.setMinimumSize(1264, 640)
         self.showMaximized()
 
         # 중앙 위젯
@@ -364,6 +365,7 @@ class MainWindow(QMainWindow):
             # 리로드 시 앱 종료 방지
             return
 
+        Logger.set_callback(None)
         self.signals.log_updated.disconnect()
         self.signals.servo_updated.disconnect()
         self.signals.inverter_updated.disconnect()
@@ -509,10 +511,9 @@ class MainWindow(QMainWindow):
         )
 
     def add_log_to_ui(self, log_msg, level):
-        """UI에 로그 추가"""
-        if hasattr(self, 'logs_page'):
-            # self.pages.logs_page.add_log(log_msg)
-            self.signals.log_updated.emit(log_msg, level)
+        # Logger can be called on camera and PLC threads. Only the UI slot
+        # connected to this signal may touch the log widget.
+        self.signals.log_updated.emit(log_msg, level)
 
 # if __name__ == "__main__":
 #     import sys

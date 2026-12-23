@@ -72,6 +72,7 @@ class ReplayRuntimeExecutionConfig:
     output_label_prefix: str = "replay-runtime"
     preflight: dict[str, object] | None = None
     calibration_context: RuntimeCalibrationContext | None = None
+    prepared_model: object | None = None
 
 
 @dataclass(slots=True)
@@ -100,11 +101,11 @@ def execute_replay_runtime(config: ReplayRuntimeExecutionConfig) -> ReplayRuntim
 
     output_root = resolve_output_root(config.output_root, app_config)
     manifest = load_manifest(session_dir)
-    model = load_model(model_path)
+    model = config.prepared_model if config.prepared_model is not None else load_model(model_path)
 
     lines_path = session_dir / str(manifest.get("files", {}).get("lines", "lines.npy"))
     timestamps_path = session_dir / str(manifest.get("files", {}).get("timestamps", "timestamps.npy"))
-    cube = np.load(lines_path, allow_pickle=False)
+    cube = np.load(lines_path, mmap_mode="r", allow_pickle=False)
     timestamps_s = np.load(timestamps_path, allow_pickle=False).astype(np.float64, copy=False)
 
     if config.max_frames is not None:

@@ -17,6 +17,7 @@ class XGTTester:
         self.ip = ip
         self.port = port
         self.timeout = 10
+        self.pending_tasks = {}
         self.sock = None
         self.connected = False
 
@@ -314,12 +315,13 @@ class XGTTester:
         packet = self._create_status_packet()
         ret, response = self.send_packet_to_plc(packet)
         if ret and response is not None and len(response) > 36:
-            sys_state = response[28:36]
-            # log(f"시스템 상태: {sys_state}")
+            return True
         elif response is None:
             log("[WARNING] PLC 상태 체크 응답 없음")
         else:
             log(f"[WARNING] PLC 상태 체크 응답이 충분하지 않음, {len(response)}")
+
+        return False
 
     def read_bit_packet(self, address: int) -> Optional[int]:
         """해당 주소에 저장된 비트 값 읽기"""
@@ -342,41 +344,28 @@ class XGTTester:
             self.disconnect()
         return ret
 
-    pending_tasks = {}
     def schedule_bit_off(self, address: int, delay: float = 0.1):
         """비트 끄기 예약"""
         execute_time = time.perf_counter() + delay
         self.pending_tasks[address] = execute_time
 
-    def process_bit_off(self):
-        """예약된 비트 off 처리 실행"""
-        if not self.pending_tasks:
-            return
-
-        current_time = time.perf_counter()
+    def process_bit_off(self, *, force=False):
+        """Keep unconfirmed OFF requests for retry. Never retry an ON."""
+        ok = True
         for address, execute_time in list(self.pending_tasks.items()):
-            if current_time >= execute_time:
-                try:
-                    success = self.write_bit_packet(address, 0)
-                    if success:
-                        del self.pending_tasks[address]
-                except Exception:
-                    del self.pending_tasks[address]
-            else:
-                pass # 아직 시간 안됨
-
-    def plush_bit_off(self):
-        """예약 목록 비우기"""
-        if not self.pending_tasks:
-            return
-
-        for address in self.pending_tasks:
+            if not force and time.perf_counter() < execute_time:
+                continue
             try:
                 success = self.write_bit_packet(address, 0)
-                if not success:
-                    pass
             except Exception:
-                pass
+                success = False
+            if success:
+                del self.pending_tasks[address]
+            else:
+                ok = False
+                self.pending_tasks[address] = time.perf_counter() + 0.1
+        return ok
 
-        if self.pending_tasks:
-            self.plush_bit_off()
+    def plush_bit_off(self):
+        """Attempt each remaining OFF once on shutdown."""
+        return self.process_bit_off(force=True)

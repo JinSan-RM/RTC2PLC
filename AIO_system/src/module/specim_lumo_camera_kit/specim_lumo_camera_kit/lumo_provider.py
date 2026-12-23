@@ -798,6 +798,7 @@ class NativeLumoFrameSource(FrameSource):
             return
 
         start_mono = time.monotonic()
+        self.capture_clock_origin_s = start_mono
         no_frame_deadline = start_mono + self._START_TIMEOUT_SECONDS
         frame_index = 0
         while not self._closed:

@@ -648,6 +648,8 @@ def build_default_camera_connection_config():
         "hyperspectral": {
             "enabled": True,
             "connection_mode": "breeze",
+            "camera_model": "fx17e",
+            "camera_backend": "sdk",
             "host": HOST,
             "command_port": COMMAND_PORT,
             "event_port": EVENT_PORT,
@@ -688,6 +690,7 @@ def build_default_camera_connection_config():
                 "model_path": DEFAULT_SPECTRAL_MODEL_PATH,
                 "model_source": "model_file",
                 "model_input_kind": "raw",
+                "plc_profiles": {},
                 "reference_required": False,
                 "reference_paths": {},
                 "use_bundle_runtime_params": False,

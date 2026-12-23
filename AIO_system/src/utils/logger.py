@@ -27,7 +27,7 @@ class Logger:
         cls._log_callback = callback
 
     @classmethod
-    def log(cls, message, skip_frames=1):  # ← skip_frames 추가
+    def log(cls, message, skip_frames=1, *, ui_message=None):
         """로그 메시지 출력"""
         # 호출 위치 정보 (skip_frames만큼 거슬러 올라감)
         frame = inspect.currentframe()
@@ -68,7 +68,9 @@ class Logger:
         # UI 콜백 호출
         if cls._log_callback:
             try:
-                cls._log_callback(log_msg, level)
+                # Keep source locations and verbose diagnostics on the console.
+                display = message if ui_message is None else ui_message
+                cls._log_callback(f"[{timestamp}] {display}", level)
             except Exception as e:
                 print(f"로그 콜백 오류: {e}")
 
@@ -76,6 +78,6 @@ class Logger:
 
 
 # 편의 함수
-def log(message):
+def log(message, *, ui_message=None):
     """로그 출력 (어디서든 사용 가능)"""
-    return Logger.log(message, skip_frames=2)
+    return Logger.log(message, skip_frames=2, ui_message=ui_message)

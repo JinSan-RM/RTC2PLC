@@ -2,6 +2,10 @@
 진단 페이지 - IO 체크 및 로그
 """
 
+from collections import deque
+from html import escape
+import re
+
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QButtonGroup, QPushButton, QTextEdit,
@@ -351,6 +355,10 @@ class IOCheckTab(QWidget):
 
 class LogTab(QWidget):
     """로그 탭"""
+    LEVELS = (None, "info", "warning", "error")
+    COLORS = {"info": "#155E91", "warning": "#915500", "error": "#BB3028"}
+    HISTORY_LIMIT = 1000
+
     def __init__(self, app):
         super().__init__()
         self.app = app
@@ -438,6 +446,9 @@ class LogTab(QWidget):
         self.log_text = QTextEdit()
         self.log_text.setObjectName("log_text")
         self.log_text.setReadOnly(True)
+        self.log_text.document().setMaximumBlockCount(self.HISTORY_LIMIT)
+        self._entries = deque(maxlen=self.HISTORY_LIMIT)
+        self._level = None
         contents_layout.addWidget(self.log_text)
         main_layout.addWidget(outer_box)
         main_layout.addSpacing(25)
@@ -446,45 +457,47 @@ class LogTab(QWidget):
         self.apply_styles()
 
     def add_log(self, message, level="info"):
-        """로그 추가"""
-        timestamp = QDateTime.currentDateTime().toString("yyyy-MM-dd hh:mm:ss")
-
+        # Logger uses the first bracketed tag as the level, including PLC events.
         level = level.lower()
+        if level in ("err", "critical", "fatal", "plc 오류"):
+            level = "error"
+        elif level in ("warn", "plc 취소", "plc 기한 초과", "plc 제외"):
+            level = "warning"
+        elif level not in self.COLORS:
+            level = "info"
 
-        # 레벨별 색상
-        colors = {
-            "info": "#58a6ff",
-            "warning": "#d29922",
-            "error": "#f85149"
-        }
-        color = colors.get(level, "#c9d1d9")
+        stamp = re.match(r"^\[(\d{2}:\d{2}:\d{2}\.\d{3})\] ", message)
+        timestamp = stamp[1] if stamp else QDateTime.currentDateTime().toString("HH:mm:ss.zzz")
+        body = message[stamp.end():] if stamp else message
+        text = escape(body).replace("\n", "<br>")
+        entry = (f'<span style="color:#586571">[{timestamp}]</span> '
+                 f'<span style="color:{self.COLORS[level]}">{text}</span>')
 
-        # 레벨 아이콘
-        icons = {
-            "info": "ℹ️",
-            "warning": "⚠️",
-            "error": "❌"
-        }
-        icon = icons.get(level, "•")
-
-        log_entry = f"""
-            <span style="color: #8b949e;">[{timestamp}]</span> 
-            <span style="color: {color}; font-weight: bold;">{icon} {message}</span>
-            """
-
-        self.log_text.append(log_entry)
-        self.log_text.moveCursor(QTextCursor.End)
+        # The document caps unfiltered history. In filtered views an evicted
+        # entry can leave the view even when the new entry is hidden.
+        if len(self._entries) == self.HISTORY_LIMIT and self._entries[0][0] == self._level:
+            cursor = QTextCursor(self.log_text.document())
+            cursor.movePosition(QTextCursor.NextBlock, QTextCursor.KeepAnchor)
+            if not cursor.hasSelection():
+                cursor.select(QTextCursor.BlockUnderCursor)
+            cursor.removeSelectedText()
+        self._entries.append((level, entry))
+        if self._level is None or level == self._level:
+            self.log_text.append(entry)
+            self.log_text.moveCursor(QTextCursor.End)
 
     def filter_log(self, level):
-        """로그 필터링"""
-        self.app.on_log(f"로그 필터: {level}")
-        # TODO: 실제 필터링 구현
+        self._level = self.LEVELS[level]
+        self.log_text.clear()
+        for severity, entry in self._entries:
+            if self._level is None or severity == self._level:
+                self.log_text.append(entry)
+        self.log_text.moveCursor(QTextCursor.End)
 
     def clear_log(self):
-        """로그 지우기"""
+        self._entries.clear()
         self.log_text.clear()
-        self.app.on_log("로그 지움")
-        self.app.on_popup("info", "로그 지우기 ", "로그가 지워졌습니다.")
+        self.app.on_popup("info", "로그 지우기", "로그가 지워졌습니다.")
 
     def save_log(self):
         """로그 저장"""
