@@ -8,3 +8,13 @@ env*
 /AIO_system/env*
 *.json
 /AIO_system/log
+
+# PLC variant uses its own local environment, assets and recordings.
+/AIO_system_PLC/.venv/
+/AIO_system/.venv/
+/AIO_system_PLC/src/AI/model/
+/AIO_system_PLC/log/
+/AIO_system_PLC/output/
+/AIO_system_PLC/src/module/spectral_runtime_full_kit/model_bundles/
+/AIO_system_PLC/src/module/spectral_runtime_full_kit/reports/
+/AIO_system_PLC/plc_actions.log

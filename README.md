@@ -2,6 +2,21 @@
 
 **RTC2PLC**는 카메라로 플라스틱 소재(PET, PVC, HDPE 등)를 실시간으로 분류하고, PLC(Programmable Logic Controller)를 통해 자동화된 분류 작업을 수행하는 시스템입니다. TCP 소켓을 사용하여 카메라 이벤트와 PLC를 연동합니다.
 
+## AIO 실행 버전 선택
+
+장비 구성에 맞는 버전 하나를 선택하세요. 기존 일체형과 PLC 분리형은 서로 다른 프로그램입니다.
+
+| 장비 구성 | 실행 파일 | 제어 방식 |
+| --- | --- | --- |
+| 기존 일체형 | [AIO_system/run_app.bat](AIO_system/run_app.bat) | EtherCAT과 Modbus를 통한 직접 제어 |
+| PLC 분리형 | [AIO_system_PLC/run_app.bat](AIO_system_PLC/run_app.bat) | XGT PLC 연동, Specim GigE 직접 수신 및 RAW 객체 추론 |
+
+각 폴더의 `requirements.txt`를 해당 가상환경에 설치합니다. 실행 파일은 자기 폴더의 `.venv`, `env`, 현재 활성화한 가상환경, 저장소의 `env`, 시스템 Python 순으로 확인합니다. 두 버전의 설정(`src/utils/config.json`)과 로그(`log/`)는 각각 자기 폴더에 저장합니다.
+
+- [일체형 준비 사항](AIO_system/readme.txt)에서 Npcap과 EtherCAT 설정을 확인하세요. RGB 모델 경로는 `AIO_system/src/AI/model/best.engine`입니다.
+- [분리형 사용법](AIO_system_PLC/README.md)에서 카메라와 추론 모델을 선택하세요. RGB 모델 경로는 `AIO_system_PLC/src/AI/model/weights/best_new.engine`입니다. 초분광 모델은 **설정 → 카메라 제어 → Model Path**에서 지정합니다.
+- 학습 모델과 현장 설정은 저장소에 포함되지 않습니다. 실행 시 장비 연결을 시도합니다. 화면의 긴급 정지 버튼에는 실제 정지 명령이 연결되어 있지 않습니다. 분리형의 초분광 PLC 출력은 기본 모의 계산으로 두고 검증하세요.
+
 ## 시스템 개요
 
 이 시스템은 카메라로 촬영한 플라스틱 소재를 Breeze Runtime으로 분류한 뒤, 결과를 PLC에 전송하여 물리적 동작(예: 소재 분류)을 실행합니다.
