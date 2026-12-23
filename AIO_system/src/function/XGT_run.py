@@ -12,7 +12,7 @@ from src.utils.logger import log
 
 class XGTTester:
     """PLC 통신 매니저"""
-    def __init__(self, ip="192.168.250.120", port=2004):
+    def __init__(self, ip="192.168.1.11", port=2004):
         """XGT 통신 테스터 초기화"""
         self.ip = ip
         self.port = port

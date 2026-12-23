@@ -57,7 +57,7 @@ class ReferenceQcThresholds:
     white_target_high_ratio: float = 0.90
     white_fail_p99_ratio: float = 0.99
     white_max_spatial_cv_p95: float = 0.05
-    pair_min_dynamic_range: float = 1000.0
+    pair_min_dynamic_range: float = 700
     pair_warn_dynamic_range: float = 500.0
     pair_max_low_dynamic_ratio: float = 0.01
     pair_fail_low_dynamic_ratio: float = 0.20

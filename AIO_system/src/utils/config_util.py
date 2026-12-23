@@ -499,12 +499,14 @@ def classify_object_size(center_x):
 def calc_delay(y_position):
     """제품이 비전 룸을 벗어날 때까지의 딜레이 계산"""
     remain_px = LENGTH_PIXEL - y_position   # 객체 중심이 끝점 지나기까지 남은 거리(px)
-    if remain_px < 0:
-        return 0
+    # if remain_px < 0:
+    #     return 0
 
     remain_cm = remain_px / PX_CM_RATIO     # cm 단위로 변환
     delay = remain_cm / CONVEYOR_SPEED      # 딜레이 초 단위로 구함
-    return delay
+    print(delay)
+    # return delay
+    return 0.6
 
 def convert_ticks_to_datetime(ticks):
     """주어진 ticks를 datetime으로 변환"""

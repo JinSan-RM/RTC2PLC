@@ -439,11 +439,11 @@ class LumoStreamWorker(QThread):
     def _on_async_inference_health(self, payload):
         if not isinstance(payload, dict):
             return
-        log(
-            "[INFO] Lumo inference health: "
-            f"queue={payload.get('queue_depth', 0)}, "
-            f"latency={float(payload.get('latest_latency_s', 0.0)):.3f}s"
-        )
+        # log(
+        #     "[INFO] Lumo inference health: "
+        #     f"queue={payload.get('queue_depth', 0)}, "
+        #     f"latency={float(payload.get('latest_latency_s', 0.0)):.3f}s"
+        # )
 
     def _on_async_inference_overrun(self, payload):
         depth = payload.get("queue_depth", 0) if isinstance(payload, dict) else 0
