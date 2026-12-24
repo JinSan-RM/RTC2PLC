@@ -25,7 +25,7 @@ from .gige_control import (
 )
 from .gige_discovery import GigEDevice, discover_gige_devices, specim_fx_camera_model
 from .gvsp import MONO12, MONO12_PACKED, GvspAssembler
-from .profiles import CAMERA_MODELS, normalize_camera_model
+from .profiles import CAMERA_MODELS, acquisition_defaults, normalize_camera_model
 from .local_network import AUTO_VALUE_TOKENS, normalize_mac_address
 
 _STREAM_FORMATS = {"fx10plus": (MONO12_PACKED,), "fx17e": (MONO12, MONO12_PACKED)}
@@ -68,7 +68,7 @@ class GigECameraProvider(CameraProvider):
         mac_address: str | None = None,
         serial_number: str | None = None,
         timeout_ms: int = 5000,
-        binning_spectral: int = 2,
+        binning_spectral: int | None = None,
         binning_spatial: int = 1,
         gain: float | None = None,
     ) -> None:
@@ -82,6 +82,8 @@ class GigECameraProvider(CameraProvider):
         self._mac = normalize_mac_address(mac_address) if mac_address else None
         if mac_address and not re.fullmatch(r"(?:[0-9A-F]{2}-){5}[0-9A-F]{2}", self._mac or ""):
             raise ValueError(f"Invalid {self._model_name} MAC address: {mac_address!r}.")
+        if binning_spectral is None:
+            binning_spectral = acquisition_defaults(self._camera_model)["binning_spectral"]
         if timeout_ms <= 0 or binning_spectral <= 0 or binning_spatial <= 0:
             raise ValueError(f"{self._model_name} timeout and binning factors must be positive.")
         if gain is not None and not math.isfinite(gain):
@@ -92,14 +94,12 @@ class GigECameraProvider(CameraProvider):
 
     def open(self, settings: CameraSettings | None = None) -> FrameSource:
         if settings is None:
-            settings = CameraSettings(band_count=224, spatial_width=640)
-            if self._camera_model == "fx10plus":
-                settings = CameraSettings(
-                    band_count=100,
-                    spatial_width=1024,
-                    line_rate_hz=50.0,
-                    rgb_bands=(42, 25, 8),
-                )
+            defaults = acquisition_defaults(self._camera_model)
+            settings = CameraSettings(
+                band_count=defaults["band_count"], spatial_width=defaults["spatial_width"],
+                integration_time_us=defaults["integration_time_us"], line_rate_hz=defaults["line_rate_hz"],
+                rgb_bands=tuple(defaults["rgb_bands"]),
+            )
         device = self.find_device()
         client = GvcpClient(
             device.ip_address,
@@ -169,7 +169,7 @@ class GigEFX10CameraProvider(GigECameraProvider):
         mac_address: str | None = None,
         serial_number: str | None = None,
         timeout_ms: int = 5000,
-        binning_spectral: int = 2,
+        binning_spectral: int | None = None,
         binning_spatial: int = 1,
         gain: float | None = None,
     ) -> None:
@@ -275,10 +275,17 @@ class _GigEFrameSource(FrameSource):
         # A changed binning can leave the ROI dimensions unchanged.
         _, current_vertical = _set_readback(features, _VERTICAL_BINNING)
         _, current_horizontal = _set_readback(features, _HORIZONTAL_BINNING)
-        if int(features.read("Height")) != requested_shape[0] or (
-            current_vertical is not None and current_vertical != binning[0]
-        ):
-            _set_readback(features, _VERTICAL_BINNING, binning[0])
+        height = int(features.read("Height"))
+        vertical = binning[0]
+        # Old FX17e profiles may pair 224 bands with 2x on a 224-row sensor.
+        # Resolve the standard preset from readback, preserving custom band counts.
+        if self._camera_model == "fx17e" and requested_shape[0] == 224 and vertical in (1, 2):
+            if (height, current_vertical) in ((224, 1), (112, 2)):
+                vertical = 1
+            elif (height, current_vertical) in ((448, 1), (224, 2)):
+                vertical = 2
+        if height != requested_shape[0] or (current_vertical is not None and current_vertical != vertical):
+            _set_readback(features, _VERTICAL_BINNING, vertical)
         if int(features.read("Width")) != requested_shape[1] or (
             current_horizontal is not None and current_horizontal != binning[1]
         ):

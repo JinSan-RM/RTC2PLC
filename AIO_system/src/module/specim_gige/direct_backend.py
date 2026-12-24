@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from .base import CameraProvider
-from .profiles import CAMERA_MODELS, normalize_camera_model
+from .profiles import CAMERA_MODELS, acquisition_defaults, normalize_camera_model
 from .local_network import AUTO_VALUE_TOKENS
 
 _LEGACY_LUMO_BACKENDS = {"native": "sdk", "gige_raw": "gige"}
@@ -81,7 +81,10 @@ def build_gige_provider(args: object, config: Mapping[str, object]) -> CameraPro
             "Use the SDK for trigger mode."
         )
     gain = gige.get("gain")
-    default_spectral = stream.get("binning_spectral", 2) if model == "fx10plus" else 2
+    defaults = acquisition_defaults(model)
+    default_spectral = defaults["binning_spectral"]
+    if model == "fx10plus":
+        default_spectral = stream.get("binning_spectral", default_spectral)
     # Older FX17e snapshots can contain a stale SDK link-local address.
     # Canonical GigE settings may intentionally configure an explicit camera IP.
     configured_backend = str(config.get("camera_backend") or "").strip().lower()
@@ -100,7 +103,7 @@ def build_gige_provider(args: object, config: Mapping[str, object]) -> CameraPro
         ),
         binning_spatial=int(
             getattr(args, "binning_spatial", None)
-            or gige.get("binning_spatial", stream.get("binning_spatial", 1))
+            or gige.get("binning_spatial", stream.get("binning_spatial", defaults["binning_spatial"]))
         ),
         gain=float(gain) if gain is not None else None,
     )

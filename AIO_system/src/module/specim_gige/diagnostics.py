@@ -22,6 +22,7 @@ from .gige_provider import (
 )
 from .hsi_quality import compute_hsi_quality_summary, normalize_preview
 from .local_network import normalize_mac_address
+from .profiles import acquisition_defaults
 from .stream_worker import StreamWorker
 
 
@@ -43,11 +44,11 @@ def profile_key(config):
 
 
 def acquisition(config):
-    camera = config["camera"]
+    defaults = acquisition_defaults(config.get("camera_model"))
+    camera = config.get("camera") or {}
     gige = config.get("gige") or {}
-    result = {k: deepcopy(camera[k]) for k in CAMERA_KEYS}
-    result.update(gain=gige.get("gain"), binning_spectral=gige.get("binning_spectral", 2),
-                  binning_spatial=gige.get("binning_spatial", 1))
+    result = {k: deepcopy(camera.get(k, defaults[k])) for k in CAMERA_KEYS}
+    result.update({k: gige.get(k, defaults[k]) for k in GIGE_KEYS})
     return result
 
 

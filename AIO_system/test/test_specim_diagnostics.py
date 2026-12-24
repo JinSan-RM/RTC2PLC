@@ -3,6 +3,7 @@ import os
 import sys
 import time
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -63,6 +64,148 @@ def wait_for(app, condition, timeout=5):
     assert condition()
 
 
+@pytest.mark.parametrize("model,binning,bands,width,hz,rgb", [
+    ("fx17e", 1, 224, 640, 100, [32, 96, 160]),
+    ("fx10plus", 2, 100, 1024, 50, [42, 25, 8]),
+])
+def test_model_defaults_in_picker_diagnostics_and_provider(tab, device, monkeypatch,
+                                                          model, binning, bands, width, hz, rgb):
+    expected = dict(integration_time_us=4000, line_rate_hz=hz, gain=None,
+                    binning_spectral=binning, binning_spatial=1, band_count=bands,
+                    spatial_width=width, rgb_bands=rgb)
+    tab.camera_model.setCurrentIndex(tab.camera_model.findData(model))
+    tab.camera_backend.setCurrentIndex(tab.camera_backend.findData("gige"))
+    assert d.acquisition(tab._connection_draft()) == expected
+    selected = replace(device, model="FX17e" if model == "fx17e" else "FX10+",
+                       mac_address="02-00-00-00-00-17", serial_number="T17")
+    monkeypatch.setattr(camera_tab, "pick_specim_fx_camera", Mock(return_value=selected))
+    tab.device_search_btn.click()
+    cfg = tab._connection_draft()
+    assert d.acquisition(cfg) == expected
+    assert d.build_gige_provider(None, cfg)._binning == (binning, 1)
+    # Older connection settings can omit GigE options altogether.
+    cfg.pop("gige", None)
+    assert d.acquisition(cfg) == expected
+    assert d.build_gige_provider(None, cfg)._binning == (binning, 1)
+    assert gige_provider.GigECameraProvider(camera_model=model)._binning == (binning, 1)
+    dialog = ui.AcquisitionDialog(tab, cfg, Mock())
+    assert d.acquisition(dialog._draft()) == expected
+    dialog.deleteLater()
+    tab.app._save_config.assert_not_called()
+
+
+def test_fx17e_defaults_recover_legacy_profile_without_writing_to_camera_or_config(tab, monkeypatch):
+    tab.camera_model.setCurrentIndex(tab.camera_model.findData("fx17e"))
+    tab.camera_backend.setCurrentIndex(tab.camera_backend.findData("gige"))
+    cfg = d.update_acquisition(tab._connection_draft(), dict(
+        integration_time_us=5000, binning_spectral=2, gain=4, binning_spatial=1))
+    key = d.profile_key(cfg)
+    cfg["acquisition_profiles"] = {key: {"라인 A": {**d.acquisition(cfg), "mirror_line": True}}}
+    cfg["active_profiles"] = {key: "라인 A"}
+    before = deepcopy(cfg)
+    forbidden = Mock(side_effect=AssertionError("unexpected hardware access"))
+    monkeypatch.setattr(gige_provider, "GvcpClient", forbidden)
+    monkeypatch.setattr(d, "GvcpClient", forbidden)
+    commit = Mock()
+    dialog = ui.AcquisitionDialog(tab, cfg, commit)
+    dialog.restore.click()
+    assert dialog.fields["binning_spectral"].value() == 2
+    dialog.defaults.click()
+    draft = dialog._draft()
+    assert draft["camera"] == dict(band_count=224, spatial_width=640, integration_time_us=4000,
+                                   line_rate_hz=100, rgb_bands=[32, 96, 160])
+    assert draft["gige"] == dict(binning_spectral=1, binning_spatial=1, gain=None)
+    assert not draft["breeze_compat"]["mirror_line"]
+    assert draft["lumo"] == cfg["lumo"]
+    assert cfg == before
+    commit.assert_not_called()
+    forbidden.assert_not_called()
+    dialog.fields["binning_spectral"].setValue(2)
+    assert dialog._draft()["camera"]["band_count"] == 112
+    assert dialog._draft()["camera"]["rgb_bands"] == [16, 48, 80]
+    dialog.restore.click()
+    assert dialog.fields["integration_time_us"].value() == 5000
+    assert dialog.mirror.isChecked()
+    dialog.deleteLater()
+
+
+@pytest.mark.parametrize("profile", [{}, {"binning_spectral": 2}], ids=["model-default", "legacy-2x"])
+@pytest.mark.parametrize("native,current,expected,writes", [
+    (224, 1, 1, []), (224, 2, 1, [1]), (448, 2, 2, []), (448, 1, 2, [2]),
+])
+def test_fx17e_default_capture_geometry(device, monkeypatch, profile, native, current, expected, writes):
+    changes = []
+
+    class Features(dict):
+        can_read = can_write = dict.__contains__
+        read = dict.__getitem__
+
+        def selection_value(self, *args):
+            return None
+
+        def write(self, name, value):
+            self[name] = value
+            if name == "BinningVertical":
+                changes.append(value)
+                self["Height"] = native // value
+
+    features = Features(AcquisitionStart=1, AcquisitionStop=1, Width=640, Height=native // current,
+                        BinningVertical=current, BinningHorizontal=1, ExposureTime=5000, AcquisitionLineRate=100)
+    monkeypatch.setattr(gige_provider, "load_features", lambda _: features)
+    monkeypatch.setattr(gige_provider._GigEFrameSource, "_keep_alive", lambda self: None)
+    client = Mock()
+    client.read_register.side_effect = [0, 2]
+    provider = d.build_gige_provider(None, {"camera_model": "fx17e", "gige": profile})
+    source = gige_provider._GigEFrameSource(client, replace(device, model="FX17e"),
+                                            "fx17e", CameraSettings(), .5)
+    try:
+        source.configure(provider._binning, None)
+        assert changes == writes
+        status = source.get_status()
+        assert (status["bands"], status["width"], status["binning_spectral"]) == (224, 640, expected)
+    finally:
+        source.close()
+
+
+def test_gige_switch_leaves_sdk_and_model_drafts_intact(tab):
+    tab.camera_model.setCurrentIndex(tab.camera_model.findData("fx17e"))
+    tab.camera_backend.setCurrentIndex(tab.camera_backend.findData("sdk"))
+    assert tab.lumo_integration_time.text() == "5000"
+    tab.camera_backend.setCurrentIndex(tab.camera_backend.findData("gige"))
+    assert tab.lumo_integration_time.text() == "4000"
+    tab.camera_backend.setCurrentIndex(tab.camera_backend.findData("sdk"))
+    assert tab.lumo_integration_time.text() == "5000"
+    tab.lumo_integration_time.setText("4610")
+    tab.camera_backend.setCurrentIndex(tab.camera_backend.findData("gige"))
+    tab.camera_model.setCurrentIndex(tab.camera_model.findData("fx10plus"))
+    assert tab.lumo_integration_time.text() == "4000"
+    tab.camera_model.setCurrentIndex(tab.camera_model.findData("fx17e"))
+    assert tab.lumo_integration_time.text() == "4610"
+
+
+@pytest.mark.parametrize("requested,confirmed", [(1, 2), (2, 1)])
+def test_fx17e_confirmed_224_can_be_saved_without_resizing(tab, requested, confirmed):
+    tab.camera_model.setCurrentIndex(tab.camera_model.findData("fx17e"))
+    tab.camera_backend.setCurrentIndex(tab.camera_backend.findData("gige"))
+    commit = Mock()
+    config = d.update_acquisition(tab._connection_draft(), {"binning_spectral": requested})
+    dialog = ui.AcquisitionDialog(tab, config, commit)
+    dialog.active = "test"
+    dialog._busy(True)
+    assert not dialog.defaults.isEnabled()
+    actual = {**d.acquisition(dialog._draft()), "binning_spectral": confirmed}
+    dialog._progress("actual", (actual, "192.0.2.17"))
+    dialog._finished("test")
+    commit.assert_not_called()
+    dialog.save.click()
+    saved = commit.call_args.args[0]
+    assert saved["gige"]["binning_spectral"] == confirmed
+    assert config["gige"]["binning_spectral"] == requested
+    assert saved["camera"]["band_count"] == 224
+    assert saved["camera"]["rgb_bands"] == [32, 96, 160]
+    dialog.deleteLater()
+
+
 def test_button_scope_and_busy_guard(tab):
     assert not tab.diagnostics_button.isHidden()
     tab.app.ui = SimpleNamespace(pages=SimpleNamespace(
@@ -78,7 +221,6 @@ def test_button_scope_and_busy_guard(tab):
 
 @pytest.mark.parametrize("model,expected", [("fx10plus", 51.25), ("fx17e", 100)])
 def test_read_is_passive_and_uses_model_aliases(model, expected, tab, device, monkeypatch):
-    from dataclasses import replace
     config = tab._connection_draft()
     config["camera_model"] = model
     if model == "fx17e":
@@ -242,7 +384,6 @@ def test_save_failed_and_cancel_leave_config_unchanged(panel, tab):
 
 
 def test_same_model_other_serial_does_not_inherit_acquisition_profile(panel, tab, device, monkeypatch):
-    from dataclasses import replace
     panel.fields["integration_time_us"].setValue(2750)
     panel.fields["binning_spectral"].setValue(4)
     panel.mirror.setChecked(True)

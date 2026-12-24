@@ -227,7 +227,9 @@ class AcquisitionDialog(W.QDialog):
         self.keep_gain.toggled.connect(self._gain_changed)
         self.mirror = W.QCheckBox("좌우 반전")
         self.mirror.setChecked(bool(self.config.get("breeze_compat", {}).get("mirror_line")))
-        layout.addLayout(row(self.keep_gain, self.mirror, None))
+        self.defaults = button("모델 기본값", self._load_defaults, "close")
+        self.defaults.setToolTip("선택한 모델의 기본값을 입력란에만 불러옵니다.")
+        layout.addLayout(row(self.keep_gain, self.mirror, None, self.defaults))
         self.compare = label("장비 값은 조회 또는 촬영 후 표시됩니다.", "small")
         self.compare.setMinimumHeight(32)
         self.compare.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
@@ -372,6 +374,12 @@ class AcquisitionDialog(W.QDialog):
         diag.validate(cfg)
         return cfg
 
+    def _load_defaults(self):
+        values = diag.acquisition_defaults(self.config["camera_model"])
+        self._set_values(values)
+        self.mirror.setChecked(values["mirror_line"])
+        self._note("모델 기본값을 불러왔습니다. 설정 적용 테스트 후 AIO 설정 저장을 누르세요.")
+
     def _load_profile(self):
         saved = self.profiles.get(self.presets.currentText().strip())
         if not saved:
@@ -422,7 +430,7 @@ class AcquisitionDialog(W.QDialog):
         self.message.setToolTip(text)
 
     def _busy(self, busy):
-        for widget in (self.read, self.test, self.live, self.limit, self.keep_gain, self.rgb, self.mirror,
+        for widget in (self.read, self.defaults, self.test, self.live, self.limit, self.keep_gain, self.rgb, self.mirror,
                        self.save, self.presets, self.retry, self.save_raw, *self.fields.values()):
             widget.setEnabled(not busy)
         self.restore.setEnabled(not busy and bool(self.profiles))
@@ -515,7 +523,16 @@ class AcquisitionDialog(W.QDialog):
             if ip:
                 self.config["lumo"]["ip_address"] = ip
             self.address.setText(ip or "IP 미확인")
-            self._compare()
+            # Keep the verified 224-band geometry when saving either FX17e variant.
+            # Setting the factor via _set_values avoids scaling RGB and bands twice.
+            confirmed = self.actual.get("binning_spectral")
+            requested = self.fields["binning_spectral"].value()
+            if (self.config["camera_model"] == "fx17e"
+                    and self.fields["band_count"].value() == self.actual.get("band_count") == 224
+                    and (requested, confirmed) in ((1, 2), (2, 1))):
+                self._set_values({"binning_spectral": confirmed})
+            else:
+                self._compare()
             if self.active == "live" and not self.stop_event.is_set():
                 self.test.setEnabled(True)
                 self._note("미리보기 중 · 입력값을 바꾼 뒤 변경 적용을 누르면 같은 장비로 촬영을 다시 시작합니다.")

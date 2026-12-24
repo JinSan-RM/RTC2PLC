@@ -129,6 +129,11 @@ class CameraTab(QWidget):
         if not isinstance(config, dict):
             config = {}
             self.app.config["camera_connection_config"] = config
+        hyper = config.get("hyperspectral")
+        if isinstance(hyper, dict) and direct_camera_backend(hyper) == "gige":
+            values = diag.acquisition_defaults(hyper.get("camera_model"))
+            defaults["hyperspectral"]["camera"] = {k: values[k] for k in diag.CAMERA_KEYS}
+            defaults["hyperspectral"]["camera_backend"] = "gige"
         _merge_missing(config, defaults)
         return config
 
@@ -632,9 +637,10 @@ class CameraTab(QWidget):
         self._discovery_tasks.finished.connect(self._interfaces_finished)
         self._gige_options = copy.deepcopy(hyper_config.get("gige") or {})
         self._profile_drafts = {}
+        self._using_gige_exposure_default = False
         self._active_model = self.camera_model.currentData()
         self.camera_model.currentIndexChanged.connect(self._model_changed)
-        self.camera_backend.currentIndexChanged.connect(self._update_connection_controls)
+        self.camera_backend.currentIndexChanged.connect(self._backend_changed)
         self.hyper_mode.currentIndexChanged.connect(self._connection_mode_changed)
         self._connection_mode_changed()
 
@@ -705,6 +711,22 @@ class CameraTab(QWidget):
         else:
             self.connection_note.setText("유선 인터페이스에서 장비를 검색하고 선택한 뒤 연결 설정을 적용하세요.")
 
+    def _backend_changed(self):
+        # Preserve an untouched SDK default across a GigE round trip.
+        field = self.lumo_integration_time
+        gige = self.camera_backend.currentData() == "gige"
+        if not self._gige_options and not field.isModified():
+            sdk_us = build_default_camera_connection_config()["hyperspectral"]["camera"]["integration_time_us"]
+            gige_us = diag.acquisition_defaults(self.camera_model.currentData())["integration_time_us"]
+            if gige and field.text() == str(sdk_us):
+                field.setText(str(gige_us))
+                self._using_gige_exposure_default = True
+            elif not gige and self._using_gige_exposure_default and field.text() == str(gige_us):
+                field.setText(str(sdk_us))
+        if not gige:
+            self._using_gige_exposure_default = False
+        self._update_connection_controls()
+
     def _model_changed(self):
         model = self.camera_model.currentData()
         fields = (self.lumo_mac, self.lumo_ip, self.lumo_serial, self.lumo_band_count, self.lumo_spatial_width,
@@ -714,14 +736,19 @@ class CameraTab(QWidget):
             self.lumo_mirror_line.isChecked(),
         )
         self._active_model = model
-        default = ("gige", ["", "", "", "100", "1024", "4000", "50", "42,25,8"]) if model == "fx10plus" else (
-            "gige", ["", "", "", "224", "640", "4000", "100", "32,96,160"]
-        )
-        backend, values, self._gige_options, mirror = self._profile_drafts.get(model, (*default, {}, False))
-        self.lumo_mirror_line.setChecked(mirror)
-        for field, value in zip(fields, values):
-            field.setText(value)
-        self.camera_backend.setCurrentIndex(self.camera_backend.findData(backend))
+        if model in self._profile_drafts:
+            backend, values, self._gige_options, mirror = self._profile_drafts[model]
+            self.lumo_mirror_line.setChecked(mirror)
+            for field, value in zip(fields, values):
+                field.setText(value)
+        else:
+            backend = "gige"
+            for field in (self.lumo_mac, self.lumo_ip, self.lumo_serial):
+                field.clear()
+            self._gige_options = {}
+            self._show_acquisition(diag.acquisition_defaults(model))
+        with QSignalBlocker(self.camera_backend):
+            self.camera_backend.setCurrentIndex(self.camera_backend.findData(backend))
         self._update_connection_controls()
 
     def _pick_device(self):
@@ -733,7 +760,10 @@ class CameraTab(QWidget):
         model = specim_fx_camera_model(device)
         if model is None:
             return
+        using_gige = self.camera_backend.currentData() == "gige"
         self.camera_model.setCurrentIndex(self.camera_model.findData(model))
+        if using_gige:
+            self.camera_backend.setCurrentIndex(self.camera_backend.findData("gige"))
         changed_device = self.lumo_mac.text() != device.mac_address
         if changed_device:
             self._gige_options = {}
@@ -749,17 +779,11 @@ class CameraTab(QWidget):
             cfg = self._hyper_config()
             name = cfg.get("active_profiles", {}).get(device_key)
             profile = cfg.get("acquisition_profiles", {}).get(device_key, {}).get(name)
+            # Re-selecting the same device also recovers old, unsaved SDK/GigE defaults.
+            values = diag.acquisition_defaults(model)
             if profile:
-                self._show_acquisition(profile)
-            elif changed_device:
-                # Never transfer a previous device's exposure, gain or orientation.
-                fx10 = model == "fx10plus"
-                self._show_acquisition({
-                    "band_count": 100 if fx10 else 224, "spatial_width": 1024 if fx10 else 640,
-                    "integration_time_us": 4000, "line_rate_hz": 50 if fx10 else 100,
-                    "rgb_bands": [42, 25, 8] if fx10 else [32, 96, 160], "mirror_line": False,
-                    "gain": None, "binning_spectral": 2, "binning_spatial": 1,
-                })
+                values.update(profile)
+            self._show_acquisition(values)
         self._refresh_active_pair(force=changed_device)
         self.hyper_status.setText("선택됨 · 적용 전")
         if device.same_subnet:
@@ -994,11 +1018,13 @@ class CameraTab(QWidget):
             skip_scan=self.lumo_skip_scan.isChecked(),
         )
         camera = config["camera"]
+        defaults = diag.acquisition_defaults(config["camera_model"])
         camera.update(
-            band_count=self._read_int_input(self.lumo_band_count, "Band Count", 224, minimum=1),
-            spatial_width=self._read_int_input(self.lumo_spatial_width, "Spatial Width", 640, minimum=1),
-            integration_time_us=self._read_int_input(self.lumo_integration_time, "Integration Time", 4000, minimum=1),
-            line_rate_hz=self._read_float_input(self.lumo_line_rate, "Line Rate", 100.0, minimum=0.0),
+            band_count=self._read_int_input(self.lumo_band_count, "Band Count", defaults["band_count"], minimum=1),
+            spatial_width=self._read_int_input(self.lumo_spatial_width, "Spatial Width", defaults["spatial_width"], minimum=1),
+            integration_time_us=self._read_int_input(
+                self.lumo_integration_time, "Integration Time", defaults["integration_time_us"], minimum=1),
+            line_rate_hz=self._read_float_input(self.lumo_line_rate, "Line Rate", defaults["line_rate_hz"], minimum=0.0),
             rgb_bands=self._parse_rgb_bands(self.lumo_rgb_bands.text()),
         )
         config["breeze_compat"]["mirror_line"] = self.lumo_mirror_line.isChecked()
