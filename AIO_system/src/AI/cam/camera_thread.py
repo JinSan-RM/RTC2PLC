@@ -13,9 +13,8 @@ from src.utils.logger import log
 from src.AI.cam.basler_manager import BaslerCameraManager
 from src.utils.config_util import CAMERA_CONFIGS
 from src.AI.tracking.detection_box import ConveyorBoxZone, ConveyorBoxManager, DetectedObject
-from src.AI.tracking.part_MC_entrance_traffic_detect import EntranceBoxZone, EntranceBoxManager
-from src.AI.tracking.part_MC_small_material_classify import LineCrossManager, LineCrossZone
-
+#추가
+from src.AI.block_detect import BlockDetector
 
 class CameraThread(QThread):
     """
@@ -25,18 +24,18 @@ class CameraThread(QThread):
     """
     frame_ready = Signal(np.ndarray)
     error_occurred = Signal(str)
-    #tensorRT
-    # 클래스 상수
-    # CLASS_COLORS = {
-    #     'PET': (0, 165, 255),
-    #     'PE': (255, 0, 0),
-    #     'PP': (0, 255, 0),
-    #     'PS': (255, 0, 255)
-    # }
 
+    # 클래스 상수
     CLASS_COLORS = {
-        'PLASTIC': (255, 255, 255)
+        'PET': (255, 165, 0),
+        'PE': (0, 0, 255),
+        'PP': (0, 255, 0),
+        'PS': (255, 0, 255)
     }
+
+    # CLASS_COLORS = {
+    #     'PLASTIC': (255, 255, 255)
+    # }
 
     def __init__(
         self,
@@ -53,18 +52,12 @@ class CameraThread(QThread):
         self.running = False
 
         # 카메라 설정 로드
-        self.config = dict(CAMERA_CONFIGS.get(camera_index, {}))
-        connection_config = self._load_connection_config(camera_index)
-        self.connection_enabled = bool(connection_config.get("enabled", True))
-        self.device_index = self._resolve_int(
-            connection_config.get("camera_index"),
-            camera_index,
-        )
-        self.camera_ip = str(
-            connection_config.get("camera_ip", "")
-            or ""
-        ).strip()
-        self.fallback_webcam = bool(connection_config.get("fallback_webcam", True))
+        self.config = CAMERA_CONFIGS.get(camera_index, {})
+        channels = getattr(app, "config", {}).get("camera_connection_config", {}).get("rgb_cameras", {})
+        connection = channels.get(str(camera_index), {})
+        self.device_index = int(connection.get("camera_index", camera_index))
+        self.camera_ip = str(connection.get("camera_ip") or "").strip() or None
+        self.fallback_webcam = connection.get("fallback_webcam", True)
         roi = self.config.get('roi', None)
 
         # Basler 카메라 초기화
@@ -74,15 +67,14 @@ class CameraThread(QThread):
         )
 
         # 박스 매니저 생성
-        self.box_manager = None
-        check_type = self.config.get('type')
-        if check_type == 'box':
-            self.box_manager = self._create_box_manager()
-        elif check_type == 'entrance':
-            # 배출 감지 박스 매니저 생성
-            self.box_manager = self._create_entrance_box_manager()
-        elif check_type == 'line':
-            self.box_manager = self._create_line_manager()
+        self.box_manager = self._create_box_manager()
+        #추가
+        self.block_detector = BlockDetector(
+            box_manager=self.box_manager,
+            camera_index=camera_index,
+            block_threshold=3.0,
+            position_threshold=100
+        )
 
         # 캐싱된 결과 (프레임 스킵용)
         self.last_detected_objects = []
@@ -96,23 +88,6 @@ class CameraThread(QThread):
 
         self.frame_offset = camera_index * 8
 
-    def _load_connection_config(self, camera_index: int):
-        app_config = getattr(self.app, "config", {}) or {}
-        camera_config = app_config.get("camera_connection_config", {})
-        if not isinstance(camera_config, dict):
-            return {}
-        rgb_cameras = camera_config.get("rgb_cameras", {})
-        if not isinstance(rgb_cameras, dict):
-            return {}
-        config = rgb_cameras.get(str(camera_index), {})
-        return config if isinstance(config, dict) else {}
-
-    def _resolve_int(self, value, default: int):
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return int(default)
-
     def _create_box_manager(self):
         """카메라별 박스 생성"""
         boxes = []
@@ -123,67 +98,23 @@ class CameraThread(QThread):
                 y=box_cfg['y'],
                 width=box_cfg['width'],
                 height=box_cfg['height'],
-                target_classes=box_cfg['target_classes'],
-                plc_callback=self.airknife_callback
+                target_classes=box_cfg['target_classes']
             )
             boxes.append(box)
         log(f"카메라 {self.camera_index}: {len(boxes)}개 박스 생성")
         return ConveyorBoxManager(boxes)
-
-    def _create_entrance_box_manager(self):
-        """카메라별 배출 감지 박스 생성"""
-        boxes = []
-        for box_cfg in self.config.get('entrance_boxes', []):
-            box = EntranceBoxZone(
-                box_id=box_cfg['box_id'],
-                x=box_cfg['x'],
-                y=box_cfg['y'],
-                width=box_cfg['width'],
-                height=box_cfg['height'],
-                target_classes=box_cfg['target_classes'],
-                airknife_callback=self.airknife_callback
-            )
-            boxes.append(box)
-        log(f"카메라 {self.camera_index}: {len(boxes)}개 배출 감지 박스 생성")
-        return EntranceBoxManager(boxes)
-
-    def _create_line_manager(self):
-        """카메라별 선 통과 감지 영역 생성"""
-        boxes = []
-        for line_cfg in self.config.get('line', []):
-            line = LineCrossZone(
-                    line_id=line_cfg['line_id'],
-                    x=line_cfg['x'],
-                    y=line_cfg['y'],
-                    width=line_cfg['width'],
-                    height=line_cfg['height'],
-                    on_cross_callback=self.airknife_callback
-            )
-            boxes.append(line)
-        log(f"카메라 {self.camera_index}: {len(boxes)}개 감지 라인 생성")
-        return LineCrossManager(boxes)
 
     def run(self):
         """스레드 실행"""
         log(f"📷 카메라 {self.camera_index + 1} 스레드 시작")
         self.running = True
 
-        if not self.connection_enabled:
-            error_msg = f"카메라 {self.camera_index + 1} 연결이 비활성화되어 있습니다."
-            log(error_msg)
-            self.error_occurred.emit(error_msg)
-            return
-
         # 카메라 초기화
-        camera_ip = self.camera_ip or None
-        if not self.camera_manager.initialize(camera_ip=camera_ip):
-            log(f"카메라 {self.camera_index + 1} Basler 실패, 웹캠 시도")
-
+        if not self.camera_manager.initialize(camera_ip=self.camera_ip):
             if not self.fallback_webcam:
-                error_msg = f"카메라 {self.camera_index + 1} Basler 초기화 실패"
-                log(error_msg)
-                self.error_occurred.emit(error_msg)
+                self.error_occurred.emit(f"RGB 카메라 {self.camera_index + 1} 연결 실패")
                 return
+            log(f"카메라 {self.camera_index + 1} Basler 실패, 웹캠 시도")
 
             # 웹캠 폴백
             cap = cv2.VideoCapture(self.device_index, cv2.CAP_DSHOW)
@@ -218,9 +149,10 @@ class CameraThread(QThread):
                     if frame is None:
                         continue
                 else:
-                    ret, frame = cap.read()
+                    ret, bgr_frame = cap.read()
                     if not ret:
                         break
+                    frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
 
                 self.frame_count += 1
 
@@ -243,18 +175,23 @@ class CameraThread(QThread):
                 else:
                     detected_objects = []
 
+                # log(f"[DEBUG-AI-1] camera_index={self.camera_index}, detected_objects 개수={len(detected_objects) if detected_objects else 0}")
+                # if detected_objects:
+                #     for obj in detected_objects:
+                #         log(f"[DEBUG-AI-2]   obj.id={obj.id}, class={obj.class_name}")
+
                 # 4. 박스 매니저 업데이트
                 self.box_manager.update_detections(detected_objects)
 
                 # 5. AirKnife 동작
-                if len(detected_objects) > 0:
-                    self._handle_airknife()
+                # if len(detected_objects) > 0:
+                #     self._handle_airknife()
 
                 # 6. 프레임에 그리기
                 frame = self._draw_frame(frame, detected_objects)
 
                 # 7. 프레임 전송
-                self.frame_ready.emit(frame)
+                self.frame_ready.emit(frame) # == CameraView.update_frame
 
                 # FPS 계산
                 self._update_fps()
@@ -280,21 +217,30 @@ class CameraThread(QThread):
 
     def _handle_airknife(self):
         """AirKnife 동작 처리"""
-        # 순차 모드
-        for box in self.box_manager.boxes:
-            if box.is_active:
-                self._send_airknife_signal(box.box_id)
+        if self.app and self.app.use_air_sequence and self.app.air_index_iter:
+            try:
+                box_id = int(next(self.app.air_index_iter))
+                if box_id < len(self.box_manager.boxes):
+                    box = self.box_manager.boxes[box_id]
+                    if box.is_active:
+                        self._send_airknife_signal(box.box_id, 1000)
+            except StopIteration:
+                pass
+        else:
+            # 순차 모드
+            for box in self.box_manager.boxes:
+                if box.is_active:
+                    self._send_airknife_signal(box.box_id, 1000)
 
-    def _send_airknife_signal(self, air_num: int):
+    def _send_airknife_signal(self, air_num: int, on_term: int):
         """AirKnife 신호 전송"""
         if self.airknife_callback:
-            self.airknife_callback(air_num)
+            self.airknife_callback(air_num, on_term)
 
     def _draw_frame(self, frame: np.ndarray, detected_objects: List[DetectedObject]) -> np.ndarray:
         """프레임에 그리기"""
         # 1. 박스 그리기
         frame = self.box_manager.draw_all(frame)
-        # frame = self.entrance_box_manager.draw_all(frame)
 
         # 2. 감지된 객체 그리기
         for obj in detected_objects:

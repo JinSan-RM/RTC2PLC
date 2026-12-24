@@ -552,8 +552,8 @@ class NativeLumoFrameSource(FrameSource):
     ) -> None:
         LOGGER.info("Native open step1: import native module")
         self._module = _import_native_module()  # native 바인딩 모듈 로드
-        self._timeout_ms = timeout_ms         
-        self._closed = False                  
+        self._timeout_ms = timeout_ms
+        self._closed = False
         self._handle = None
         self._frame_counter = 0
         self._dropped_frames = 0
@@ -803,6 +803,7 @@ class NativeLumoFrameSource(FrameSource):
             return
 
         start_mono = time.monotonic()
+        self.capture_clock_origin_s = start_mono
         no_frame_deadline = start_mono + self._START_TIMEOUT_SECONDS
         frame_index = 0
         while not self._closed:
@@ -1149,7 +1150,7 @@ class LumoCameraProvider(CameraProvider):
     # NativeLumoFrameSource 객체를 생성한다.
     # CameraSettings 값에 따라 FrameSource를 구성해 반환한다.
     # 실제 open/start는 NativeLumoFrameSource 생성 과정에서 실행된다.
-    
+
     def _open_native(self, settings: CameraSettings) -> FrameSource:
         self._native_import_error = None
         return NativeLumoFrameSource(

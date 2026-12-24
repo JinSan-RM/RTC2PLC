@@ -22,16 +22,14 @@ from src.utils.config_util import (
 )
 from src.utils.logger import log
 from .XGT_run import XGTTester
+from .spectral_plc import describe
 
 SMALL_EVENT_TTL = 10.0
 SMALL_EVENT_MATCH_WINDOW = 0.35
 SMALL_EVENT_FALLBACK_WINDOW = 0.8
-LUMO_EVENT_TTL = 1.0
-LUMO_EVENT_CENTER_X_TOLERANCE = 80
-LUMO_EVENT_FRAME_TOLERANCE = 96
 PLC_BIT_OFF_PUMP_INTERVAL = 0.005
 PLC_STATUS_CHECK_INTERVAL = 1.0
-LUMO_FORCE_LARGE_OUTPUT = True
+PLC_MAX_DISPATCH_LAG_S = 0.050  # Discard late edges after a blocked I/O cycle.
 
 
 # region data classes
@@ -110,7 +108,8 @@ class CommManager(threading.Thread):
 
         self.trackings = Trackings()
         self._lumo_event_lock = threading.Lock()
-        self._lumo_recent_events = deque(maxlen=256)
+        self._spectral_session = None
+        self._last_plc_health_s = None
         self._lumo_last_plc_log = {}
         self._xgt_lock = threading.Lock()
         self._last_plc_bit_off_error_at = 0.0
@@ -333,17 +332,25 @@ class CommManager(threading.Thread):
                 del self.trackings.tracked_objects[obj_id]
                 log(f"객체 제거: ID={obj_id}")
 
-    def _process_plc_bit_off(self):
+    def _process_plc_bit_off(self, *, shutdown=False):
         try:
             with self._xgt_lock:
                 pending_tasks = getattr(self.xgt_tester, "pending_tasks", {}) or {}
                 pending_before = set(pending_tasks.keys())
-                self.xgt_tester.process_bit_off()
+                if not pending_before:
+                    return
+                ok = self.xgt_tester.process_bit_off(force=shutdown)
                 pending_tasks = getattr(self.xgt_tester, "pending_tasks", {}) or {}
                 processed_addresses = pending_before - set(pending_tasks.keys())
             for address in sorted(processed_addresses):
                 log(f"[PLC비트OFF] 주소=P{int(address):03X}")
+            if ok is False:
+                raise RuntimeError(f"OFF 미확인 주소 {sorted(pending_tasks)}")
         except Exception as exc:
+            self._last_plc_health_s = None
+            session = self._spectral_session
+            if session is not None and session.enabled:
+                session.stop("PLC OFF 확인 실패")
             now = time.time()
             if now - self._last_plc_bit_off_error_at >= 2.0:
                 self._last_plc_bit_off_error_at = now
@@ -455,7 +462,7 @@ class CommManager(threading.Thread):
             with self.trackings.tracking_lock:
                 if _info.obj_id in self.trackings.tracked_objects:
                     obj_data = self.trackings.tracked_objects[_info.obj_id]
-                    
+
                     if obj_data['analysis_complete']:
                         self._send_plc_pulse(_info)
                         obj_data['status'] = 'completed'
@@ -557,9 +564,9 @@ class CommManager(threading.Thread):
 
                     if not center:
                         log("[WARNING] No center position in shape data")
-                    
+
                         continue
-                    
+
                     # ==================== 라인 스캔 처리 ====================
                     # 라인 스캔이므로 X 좌표보다 Y 좌표로 객체를 구분
                     border = shape.get("Border", [])
@@ -570,7 +577,7 @@ class CommManager(threading.Thread):
 
                     y_position = center[1] if len(center) > 1 else center[0]
                     delay = calc_delay(y_position)
-                    
+
                     if y_position >= 1000:
                         continue
 
@@ -640,7 +647,7 @@ class CommManager(threading.Thread):
                     # 고정 지연 시간 후 PLC 신호 예약
                     if size == "large":
                         # 대형의 경우 즉시 펄스 신호 예약
-                        self._schedule_plc_signal_delay(obj_info, delay)    
+                        self._schedule_plc_signal_delay(obj_info, delay)
                     elif size == "small":
                         # 소형의 경우 큐에 저장
                         self._queue_small_event(obj_info, detection_time, delay)
@@ -654,7 +661,16 @@ class CommManager(threading.Thread):
         return message_buffer
 
     def on_small_material_cross_matched(self):
-        """Handle small-material trigger using FIFO queue consumption."""
+        """Match live spectral crossings by time. Keep Breeze FIFO handling separate."""
+        session = self._spectral_session
+        if session is not None:
+            if self._spectral_active(session):
+                match = session.cross(time.monotonic())
+                if match:
+                    log(f"[소형 통과] {match.material} · 라인 {match.start}-{match.end}")
+            return
+        if self._hyper_connection_mode() != "breeze":
+            return
         now = time.time()
         with self.trackings.small_lock:
             self._cleanup_small_events_locked(now)
@@ -668,7 +684,7 @@ class CommManager(threading.Thread):
 
         obj_info = matched_event.object_info
         self._send_signal(obj_info)
-    
+
     def on_small_material_cross(self):
         """Backward-compatible entrypoint for small-material line crossings."""
         self.on_small_material_cross_matched()
@@ -766,33 +782,6 @@ class CommManager(threading.Thread):
             except Exception as e:
                 log(f"[ERROR] Error in data stream: {str(e)}")
                 continue
-    def _is_duplicate_lumo_event(self, *, classification: str, center_x: int, frame_center: int) -> bool:
-        now = time.time()
-        with self._lumo_event_lock:
-            while self._lumo_recent_events:
-                oldest = self._lumo_recent_events[0]
-                if now - float(oldest.get("timestamp", 0.0)) <= LUMO_EVENT_TTL:
-                    break
-                self._lumo_recent_events.popleft()
-
-            for event in self._lumo_recent_events:
-                if str(event.get("classification")) != classification:
-                    continue
-                if abs(int(event.get("center_x", 0)) - int(center_x)) > LUMO_EVENT_CENTER_X_TOLERANCE:
-                    continue
-                if abs(int(event.get("frame_center", 0)) - int(frame_center)) > LUMO_EVENT_FRAME_TOLERANCE:
-                    continue
-                return True
-
-            self._lumo_recent_events.append(
-                {
-                    "timestamp": now,
-                    "classification": classification,
-                    "center_x": int(center_x),
-                    "frame_center": int(frame_center),
-                }
-            )
-            return False
 
     def _log_lumo_plc_skip(self, key: str, message: str, *, interval_s: float = 2.0):
         now = time.time()
@@ -805,167 +794,114 @@ class CommManager(threading.Thread):
         if should_log:
             log(message)
 
-    def process_lumo_inference_payload(self, payload):
-        if not isinstance(payload, dict):
-            self._log_lumo_plc_skip(
-                "invalid_payload",
-                f"[WARNING] Lumo PLC skip: invalid payload type={type(payload).__name__}",
-            )
-            return
+    def begin_spectral_session(self, session):
+        self.end_spectral_session()
+        self._spectral_session = session
 
+    def end_spectral_session(self, session=None):
+        current = self._spectral_session
+        if current is not None and (session is None or current is session):
+            current.stop()
+            self._spectral_session = None
+
+    def _spectral_active(self, session):
+        return (session is self._spectral_session and session.check_stream()
+                and self._hyper_enabled() and self._hyper_connection_mode() == "spectral_runtime"
+                and getattr(self.app, "monitoring_enabled", False)
+                and not self.threads.main_stop_event.is_set())
+
+    def _plc_healthy(self, now):
+        return (self.xgt_tester.connected and self._last_plc_health_s is not None
+                and 0 <= now - self._last_plc_health_s <= 2 * PLC_STATUS_CHECK_INTERVAL)
+
+    def _process_spectral_due(self):
+        """Drain absolute deadlines on the existing PLC pump, always after pending OFF bits."""
+        session = self._spectral_session
+        if session is None or not session.enabled:
+            return
+        if not self._spectral_active(session):
+            session.stop("모니터링 종료")
+            return
+        now = time.monotonic()
+        if not self._plc_healthy(now):
+            session.stop("PLC 상태 확인 실패")
+            return
+        due = session.due(now)
+        if not due:
+            return
+        when, pulse = due
         try:
-            frame_start = int(payload.get("frame_start", 0) or 0)
-            frame_end = int(payload.get("frame_end", frame_start) or frame_start)
-        except (TypeError, ValueError):
-            frame_start = 0
-            frame_end = 0
+            with self._xgt_lock:
+                now = time.monotonic()
+                if not self._spectral_active(session) or not self._plc_healthy(now):
+                    session.stop("출력 직전 상태 변경")
+                    return
+                if now - when > PLC_MAX_DISPATCH_LAG_S:
+                    log(f"[PLC 취소] {pulse.material} 라인 {pulse.start} · 실행 지연 {(now-when)*1000:.1f}ms")
+                    return
+                tester = self.xgt_tester
+                if any(addr in tester.pending_tasks for addr in (pulse.material_address, pulse.size_address)):
+                    log(f"[PLC 취소] {pulse.material} 라인 {pulse.start} · 이전 펄스 유지 중")
+                    return
+                # Commit the lane edge only after a successful material write.
+                # Ensure every attempted ON has an OFF even if its reply is lost.
+                for address in (pulse.material_address, pulse.size_address):
+                    if (not self._spectral_active(session) or not self._plc_healthy(time.monotonic())
+                            or time.monotonic() - when > PLC_MAX_DISPATCH_LAG_S):
+                        session.stop("펄스 전송 중 상태 변경 또는 지연")
+                        return
+                    try:
+                        success = tester.write_bit_packet(address=address, onoff=1)
+                    finally:
+                        tester.schedule_bit_off(address=address, delay=MIN_PULSE_WIDTH)
+                    if not success:
+                        session.stop("PLC 쓰기 실패")
+                        log(f"[PLC 오류] P{address:03X} · 출력 중단")
+                        return
+            log(f"[PLC 펄스] {pulse.material} {pulse.lane} X={pulse.sensor_x} "
+                f"라인={pulse.start}-{pulse.end} 목표={when:.6f} 실행={now:.6f} "
+                f"P{pulse.material_address:03X}/P{pulse.size_address:03X}")
+        except Exception as exc:
+            session.stop("PLC 통신 오류")
+            log(f"[PLC 오류] 출력 중단 · {exc}")
 
-        objects = payload.get("objects", [])
+    def process_lumo_inference_payload(self, payload):
+        session = self._spectral_session
+        if session is None or not isinstance(payload, dict) or not self._spectral_active(session):
+            return
+        if not session.accept_window(payload):
+            return
+        objects = payload.get("objects")
         if not isinstance(objects, list):
-            self._log_lumo_plc_skip(
-                "invalid_objects",
-                f"[WARNING] Lumo PLC skip: invalid objects type={type(objects).__name__}",
-            )
+            session.stop("객체 목록 오류")
             return
-        if not objects:
-            return
-
-        if not getattr(self.app, "monitoring_enabled", True):
-            self._log_lumo_plc_skip(
-                "monitoring_disabled",
-                f"[INFO] Lumo PLC skip: monitoring_enabled=False, objects={len(objects)}, frames={frame_start}-{frame_end}",
-            )
-            return
-
-        log(f"[INFO] Lumo PLC payload received: objects={len(objects)}, frames={frame_start}-{frame_end}")
-
+        width, height = payload["width"], payload["height"]
         for obj in objects:
-            if not isinstance(obj, dict):
-                self._log_lumo_plc_skip(
-                    "invalid_object",
-                    f"[WARNING] Lumo PLC skip: invalid object type={type(obj).__name__}",
-                )
-                continue
-            classification = str(obj.get("class", "")).strip()
-            if classification:
-                classification = classification.upper()
-            bbox = obj.get("bbox", [])
-            if not classification or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-                self._log_lumo_plc_skip(
-                    "invalid_object_fields",
-                    f"[WARNING] Lumo PLC skip: invalid object fields={obj}",
-                )
-                continue
             try:
-                x, y, w, h = [int(value) for value in bbox]
-            except (TypeError, ValueError):
-                self._log_lumo_plc_skip(
-                    "invalid_bbox",
-                    f"[WARNING] Lumo PLC skip: invalid bbox={bbox}",
-                )
-                continue
-            if w <= 0 or h <= 0:
-                self._log_lumo_plc_skip(
-                    "invalid_box_size",
-                    f"[WARNING] Lumo PLC skip: invalid box size bbox={bbox}",
-                )
-                continue
-            if abs(w) < 15:
-                self._log_lumo_plc_skip(
-                    "thin_object",
-                    f"[INFO] Lumo PLC skip: thin object width={w}, class={classification}",
-                )
+                pulse = describe(obj, width, height, session.mirrored, session.calibration)
+                x, y, w, h = obj["bbox"]
+                if pulse.start != payload["frame_start"] + y or pulse.end > payload["frame_end"]:
+                    raise ValueError("객체 라인 번호 불일치")
+            except (TypeError, KeyError, ValueError, OverflowError) as exc:
+                self._log_lumo_plc_skip(str(exc), f"[PLC 제외] {exc} · {obj!r}")
                 continue
 
-            center_x = int(x + (w // 2))
-            y_position = int(y + (h // 2))
-            frame_center = int(frame_start + y_position)
-            if y_position >= 1000:
-                self._log_lumo_plc_skip(
-                    "y_out_of_range",
-                    f"[INFO] Lumo PLC skip: y_position out of range y={y_position}, class={classification}",
-                )
-                continue
+            now = time.monotonic()
+            if session.enabled and not self._plc_healthy(now):
+                session.stop("PLC 상태 확인 실패")
+            result = session.offer(pulse, now)
+            log(f"[PLC {result}] {pulse.material} {pulse.lane} X={pulse.sensor_x}/{width} "
+                f"라인={pulse.start}-{pulse.end} 중심={pulse.captured:.6f} 목표={pulse.target:.6f} "
+                f"경과={(now-pulse.captured)*1000:.1f}ms 남음={(pulse.target-now)*1000:.1f}ms "
+                f"P{pulse.material_address:03X}/P{pulse.size_address:03X}")
+            if (payload.get("inference_mode") != "foreground_first"
+                    and not payload.get("_ui_consumed")
+                    and result != "중복" and hasattr(self.app, "on_obj_detected")):
+                self.app.on_obj_detected({
+                    "x0": x, "x1": x + w, "y0": y, "y1": y + h,
+                    "start_frame": pulse.start, "end_frame": pulse.end,
+                }, pulse.material)
 
-            size = classify_object_size(center_x)
-            if size is None:
-                self._log_lumo_plc_skip(
-                    "guideline",
-                    f"[가이드라인] Lumo PLC skip: x={center_x}, class={classification}",
-                )
-                continue
-            original_size = size
-            if LUMO_FORCE_LARGE_OUTPUT and size == "small":
-                size = "large"
-                self._log_lumo_plc_skip(
-                    f"force_large:{classification}:{center_x // 20}",
-                    f"[INFO] Lumo PLC force large output: class={classification}, x={center_x}, original_size={original_size}",
-                    interval_s=1.0,
-                )
-
-            if size == "large":
-                plc_value = PLASTIC_VALUE_MAPPING_LARGE.get(classification)
-            elif size == "small":
-                plc_value = PLASTIC_VALUE_MAPPING_SMALL.get(classification)
-            else:
-                plc_value = None
-            size_addr = PLASTIC_SIZE_MAPPING.get(size)
-            if not plc_value or not size_addr:
-                log(f"[WARNING] Lumo PLC mapping failed: class={classification}, size={size}")
-                continue
-
-            if self._is_duplicate_lumo_event(
-                classification=classification,
-                center_x=center_x,
-                frame_center=frame_center,
-            ):
-                self._log_lumo_plc_skip(
-                    f"duplicate:{classification}:{center_x // 20}",
-                    f"[INFO] duplicate Lumo PLC event skipped: class={classification}, x={center_x}",
-                    interval_s=1.0,
-                )
-                continue
-
-            delay = calc_delay(y_position)
-            detection_time = time.time()
-            with self.trackings.tracking_lock:
-                obj_id = self.trackings.obj_counter
-                self.trackings.obj_counter += 1
-                obj_info = ObjectInfo(
-                    obj_id=obj_id,
-                    classification=classification,
-                    plc_value=plc_value,
-                    size=size,
-                    size_addr=size_addr,
-                    y_position=y_position,
-                )
-                self.trackings.tracked_objects[obj_id] = {
-                    "object_info": obj_info,
-                    "detect_time": detection_time,
-                    "analysis_complete": True,
-                    "status": "scheduled",
-                }
-
-            event_info = {
-                "x0": int(x),
-                "x1": int(x + w),
-                "y0": int(y),
-                "y1": int(y + h),
-                "start_frame": frame_start,
-                "end_frame": frame_end,
-            }
-            if not bool(payload.get("_ui_consumed")) and hasattr(self.app, "on_obj_detected"):
-                self.app.on_obj_detected(event_info, classification)
-
-            if size == "large":
-                self._schedule_plc_signal_delay(obj_info, delay)
-            elif size == "small":
-                self._queue_small_event(obj_info, detection_time, delay)
-            log(
-                f"[Lumo PLC예약] ID={obj_id}, 재질={classification}, size={size}, "
-                f"Y={y_position}, delay={delay:.3f}s, "
-                f"재질주소=P{plc_value:03X}, 사이즈주소=P{size_addr:03X}"
-            )
 # endregion data stream listener
 
 # region run, start, stop, quit
@@ -1022,14 +958,21 @@ class CommManager(threading.Thread):
         try:
             while not self.threads.main_stop_event.is_set():
                 self._process_plc_bit_off()
+                self._process_spectral_due()
 
                 current_time = time.monotonic()
-                if current_time - last_status_check >= PLC_STATUS_CHECK_INTERVAL:
+                # Never start a blocking health read between ON and its pending OFF.
+                if (current_time - last_status_check >= PLC_STATUS_CHECK_INTERVAL
+                        and not self.xgt_tester.pending_tasks):
                     last_status_check = current_time
 
                     # PLC 상태 통신 점검
                     with self._xgt_lock:
-                        self.xgt_tester.status_check()
+                        ok = self.xgt_tester.status_check()
+                        self._last_plc_health_s = current_time if ok else None
+                    session = self._spectral_session
+                    if not ok and session is not None and session.enabled:
+                        session.stop("PLC 상태 확인 실패")
 
                     # 오래된 객체 정리
                     self._cleanup_old_objects()
@@ -1037,8 +980,11 @@ class CommManager(threading.Thread):
                 time.sleep(PLC_BIT_OFF_PUMP_INTERVAL)
 
         except Exception as e:
+            self.end_spectral_session()
             log(f"[ERROR] Main function error: {str(e)}")
             log(traceback.format_exc())
+        finally:
+            self._process_plc_bit_off(shutdown=True)
 
     def start_hypercam(self):
         """초분광 카메라 연결 및 감지 시작"""
@@ -1057,6 +1003,7 @@ class CommManager(threading.Thread):
 
     def stop_hypercam(self):
         """초분광 카메라 정지"""
+        self.end_spectral_session()
         # 1. stop 이벤트 설정
         self.threads.stop_event.set()
 
@@ -1315,6 +1262,3 @@ class LineScanSimulator(threading.Thread):
         self.on_small_material_cross()
 
 # endregion LineScanSimulator
-
-
-

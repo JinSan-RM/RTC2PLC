@@ -116,7 +116,7 @@ class RuntimeEventStreamer:
                 self._ipc_connection = Client(address=target, family="AF_PIPE")
             except Exception as exc:  # noqa: BLE001
                 raise StreamAdapterError(f"Failed to connect IPC pipe endpoint {target}: {exc}") from exc
-            return 
+            return
 
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

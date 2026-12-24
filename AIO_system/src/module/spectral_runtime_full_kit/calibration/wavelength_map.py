@@ -14,7 +14,7 @@ class WavelengthMapper:
     def __init__(self, wls_path: str | Path = "calibrations/wlcal1b_4210644.wls"): # wls 파일을 calibrations 폴더에 위치
         self.wls_path = Path(wls_path)
         self.wavelengths: np.ndarray = np.array([])
-        
+
         # 클래스가 생성될 때 즉시 WLS 파일을 읽어 메모리에 올린다.
         self._load_wls()
 
@@ -42,7 +42,7 @@ class WavelengthMapper:
         """
         if not (0 <= band_index < len(self.wavelengths)):
             raise IndexError(f"잘못된 밴드 인덱스입니다: {band_index}. (0 ~ {len(self.wavelengths)-1} 사이여야 합니다)")
-        
+
         return float(self.wavelengths[band_index])
 
     def get_all_wavelengths(self) -> np.ndarray:

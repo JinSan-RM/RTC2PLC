@@ -131,11 +131,59 @@ class PlsdaClassifier:
     def from_payload(cls, payload: dict[str, object]) -> "PlsdaClassifier":
         if not isinstance(payload, dict):
             raise ValueError("Invalid PLS-DA payload.")
-        model = cls(config=payload["config"])
-        model._model = payload["model"]
-        model._scaler = payload["scaler"]
-        model._class_names = payload["class_names"]
-        model._fitted_components = payload["fitted_components"]
+        if payload.get("version") != "plsda-classifier.v1":
+            raise ValueError(
+                f"Unsupported PLS-DA classifier payload version: {payload.get('version')}"
+            )
+        required_fields = {
+            "config",
+            "model",
+            "scaler",
+            "class_names",
+            "fitted_components",
+        }
+        missing = sorted(required_fields.difference(payload))
+        if missing:
+            raise ValueError(f"Invalid PLS-DA payload: missing fields {missing}.")
+
+        config_payload = payload["config"]
+        if isinstance(config_payload, PlsdaConfig):
+            config = config_payload
+        elif isinstance(config_payload, dict):
+            try:
+                config = PlsdaConfig(**config_payload)
+            except TypeError as exc:
+                raise ValueError(f"Invalid PLS-DA config payload: {exc}") from exc
+        else:
+            raise ValueError("Invalid PLS-DA payload: config must be PlsdaConfig or mapping.")
+
+        fitted_model = payload["model"]
+        if not isinstance(fitted_model, PLSRegression):
+            raise ValueError("Invalid PLS-DA payload: model must be a fitted PLSRegression.")
+        scaler = payload["scaler"]
+        if scaler is not None and not isinstance(scaler, StandardScaler):
+            raise ValueError("Invalid PLS-DA payload: scaler must be StandardScaler or None.")
+        class_names = payload["class_names"]
+        if (
+            not isinstance(class_names, list)
+            or len(class_names) < 2
+            or any(not isinstance(name, str) or not name for name in class_names)
+            or len(set(class_names)) != len(class_names)
+        ):
+            raise ValueError(
+                "Invalid PLS-DA payload: class_names must contain at least two unique names."
+            )
+        fitted_components = payload["fitted_components"]
+        if isinstance(fitted_components, bool) or not isinstance(fitted_components, int):
+            raise ValueError("Invalid PLS-DA payload: fitted_components must be an integer.")
+        if fitted_components < 1:
+            raise ValueError("Invalid PLS-DA payload: fitted_components must be positive.")
+
+        model = cls(config=config)
+        model._model = fitted_model
+        model._scaler = scaler
+        model._class_names = list(class_names)
+        model._fitted_components = fitted_components
         return model
 
     def _require_model(self) -> PLSRegression:

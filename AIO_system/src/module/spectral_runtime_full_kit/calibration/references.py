@@ -31,7 +31,7 @@ def build_reference_bundle(cube: np.ndarray, kind: str) -> ReferenceBundle:
     float_cube = cube.astype(np.float32)
     mean = np.mean(float_cube, axis=0)
     std = np.std(float_cube, axis=0)
-    
+
     return ReferenceBundle(
         kind=normalized_kind,
         mean=np.ascontiguousarray(mean),

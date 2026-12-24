@@ -2346,7 +2346,7 @@ def lumo_open(device: Any, settings_json: str) -> int:
     raise LumoNativeBindingUnavailable("unsupported native open signature")
 
 
-# streaming 시작 
+# streaming 시작
 def lumo_start(handle: int) -> int:
     lib = _load_library()
     for names in (("lumo_start", "LumoStart"),):

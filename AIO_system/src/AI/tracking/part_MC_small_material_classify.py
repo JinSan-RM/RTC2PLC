@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from src.AI.AI_manager import DetectedObject
+from src.AI.plc.AI_manager import DetectedObject
 from src.utils.config_util import (
     PLASTIC_VALUE_MAPPING_SMALL,
     PLASTIC_VALUE_MAPPING_LARGE,

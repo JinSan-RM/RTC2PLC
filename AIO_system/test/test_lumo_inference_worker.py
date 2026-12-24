@@ -78,6 +78,27 @@ class LumoInferenceWorkerTests(unittest.TestCase):
             worker.stop(drain=False)
             worker.wait(2000)
 
+    def test_drain_delivers_the_last_window_before_shutdown(self):
+        processor = _BlockingProcessor()
+        worker = LumoInferenceWorker(processor=processor, queue_max_windows=2)
+        results = []
+        worker.result_ready.connect(results.append)
+        worker.start()
+        try:
+            self.assertTrue(worker.submit(_window(0)))
+            self.assertTrue(processor.entered.wait(2))
+            self.assertTrue(worker.submit(_window(1)))
+            worker.stop(drain=True)
+            self.assertFalse(worker.submit(_window(2)))
+            processor.release.set()
+            self.assertTrue(worker.wait(2000))
+            self._events_until(lambda: len(results) == 2)
+            self.assertEqual([item["window_index"] for item in results], [0, 1])
+        finally:
+            processor.release.set()
+            worker.stop()
+            worker.wait(2000)
+
     def test_processes_accepted_windows_in_fifo_order(self):
         class Processor:
             def process(self, window):

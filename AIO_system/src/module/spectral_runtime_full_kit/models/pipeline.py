@@ -22,9 +22,12 @@ class PlsdaPipeline:
         self.preprocessor: SpectrumPreprocessor | None = None
         self.classifier: PlsdaClassifier | None = None
         self.training_input_kind: str = "raw"
+        self.training_input_band_count: int | None = None
+        self.band_contract: dict[str, object] = {}
 
     def fit(self, X: np.ndarray, y: np.ndarray, class_names: list[str]) -> "PlsdaPipeline":
         preprocessor = SpectrumPreprocessor(config=self.feature_config).fit(X, y)
+        self.training_input_band_count = int(np.asarray(X).shape[1])
         X_prepared = preprocessor.transform(X)
         classifier = PlsdaClassifier(config=self.model_config).fit(X_prepared, y, class_names=class_names)
         self.preprocessor = preprocessor
@@ -49,6 +52,8 @@ class PlsdaPipeline:
             "feature_config": asdict(self.feature_config),
             "model_config": asdict(self.model_config),
             "training_input_kind": str(getattr(self, "training_input_kind", "raw") or "raw"),
+            "training_input_band_count": getattr(self, "training_input_band_count", None),
+            "band_contract": dict(getattr(self, "band_contract", {}) or {}),
             "preprocessor": preprocessor.to_dict(),
             "classifier": classifier.to_payload(),
         }
@@ -62,6 +67,10 @@ class PlsdaPipeline:
     def load(cls, path: Path) -> "PlsdaPipeline":
         with Path(path).open("rb") as handle:
             payload = pickle.load(handle)
+        return cls.from_payload(payload)
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, object]) -> "PlsdaPipeline":
         if not isinstance(payload, dict):
             raise ValueError("Invalid pipeline payload.")
         if payload.get("version") != "plsda-pipeline.v1":
@@ -82,7 +91,15 @@ class PlsdaPipeline:
             raise ValueError("Invalid pipeline payload model sections.")
         pipeline.preprocessor = SpectrumPreprocessor.from_payload(preprocessor_payload)
         pipeline.classifier = PlsdaClassifier.from_payload(classifier_payload)
-        pipeline.training_input_kind = str(payload.get("training_input_kind", "raw") or "raw")
+        pipeline.training_input_kind = str(payload.get("training_input_kind") or "")
+        raw_band_count = payload.get("training_input_band_count")
+        pipeline.training_input_band_count = (
+            int(raw_band_count) if raw_band_count is not None else None
+        )
+        raw_band_contract = payload.get("band_contract", {})
+        pipeline.band_contract = (
+            dict(raw_band_contract) if isinstance(raw_band_contract, dict) else {}
+        )
         return pipeline
 
     def _transform(self, X: np.ndarray) -> np.ndarray:

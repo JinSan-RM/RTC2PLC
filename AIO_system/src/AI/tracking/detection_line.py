@@ -1,13 +1,8 @@
-"""
-src/AI/tracking/detection_line.py
-"""
 from typing import Tuple, Dict
-import time
-from collections import defaultdict
-
 import cv2
 import numpy as np
-
+import time
+from collections import defaultdict
 
 class LineCounter:
     """
@@ -17,6 +12,7 @@ class LineCounter:
     
     현재는 박스안에 들어오면 부는 형태로 바꿀 예정이라서 필요 없음
     """
+
     def __init__(self, line_start: Tuple[int, int], line_end: Tuple[int, int],
                  thickness: int = 3, buffer_zone: int = 50):
         self.line_start = line_start
@@ -32,7 +28,6 @@ class LineCounter:
         self.detailed_stats = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
 
     def is_line_crossed(self, obj_id: int, center: Tuple[int, int]) -> bool:
-        """라인을 통과했는가"""
         x, y = center
         dx = self.line_end[0] - self.line_start[0]
         dy = self.line_end[1] - self.line_start[1]
@@ -66,7 +61,6 @@ class LineCounter:
                       (self.line_end[1] - self.line_start[1]) * (x - self.line_start[0]))
 
     def update_stats(self, class_name: str, metainfo: Dict = None):
-        """업데이트"""
         if class_name in self.class_counts:
             self.class_counts[class_name] += 1
             if metainfo:
@@ -74,7 +68,6 @@ class LineCounter:
                 self.detailed_stats[class_name]['shape'][metainfo.get('shape', '기타')] += 1
 
     def cleanup_old_tracks(self, timeout: int = 5):
-        """오래된 트래킹 제거"""
         current_time = time.time()
         to_remove = [obj_id for obj_id, data in self.tracked_objects.items()
                      if current_time - data['last_seen'] > timeout]
@@ -83,7 +76,6 @@ class LineCounter:
             self.crossed_objects.discard(obj_id)
 
     def draw_line(self, frame: np.ndarray) -> np.ndarray:
-        """라인 그리기"""
         cv2.line(frame, self.line_start, self.line_end, (0, 255, 0), self.thickness)
         mid_point = ((self.line_start[0] + self.line_end[0]) // 2,
                      (self.line_start[1] + self.line_end[1]) // 2)

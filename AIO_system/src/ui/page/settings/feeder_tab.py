@@ -54,6 +54,8 @@ class FeederController(QWidget):
 
         self._init_ui()
 
+        self.apply_styles()
+
     def _init_ui(self):
         layout = QVBoxLayout(self)
         layout.setSpacing(0)
@@ -264,9 +266,6 @@ class FeederController(QWidget):
             value_info.decimal_point,
             parent_layout
         ))
-
-        _input.validator().setNotation(QDoubleValidator.Notation.StandardNotation)
-
         _input.setPlaceholderText(f"{value_info.min_val} ~ {value_info.max_val} 입력 가능")
         _input.setObjectName("input_field")
         _input.setFixedSize(600, 40)
@@ -325,7 +324,6 @@ class FeederController(QWidget):
             freq = float(getattr(self, f"{inverter_name}_target_freq").text())
             self.app.on_set_freq(inverter_name, freq)
             log(f"{inverter_name} 주파수 설정: {freq} Hz")
-            self.app.on_popup("info", "주파수 설정" , f"{inverter_name} 주파수 설정: {freq} Hz")
 
             freq_label = self.findChild(QLabel, f"{inverter_name}_freq")
             if freq_label:
@@ -333,7 +331,6 @@ class FeederController(QWidget):
         except ValueError:
             txt = getattr(self, f"{inverter_name}_target_freq").text()
             log(f"잘못된 주파수 값: {txt}")
-            self.app.on_popup("error", f"잘못된 주파수 값: {txt}", "주파수 값을 확인해 주세요.")
 
     def on_set_acc(self, inverter_name: str):
         """가속 시간 설정"""
@@ -341,7 +338,6 @@ class FeederController(QWidget):
             acc = float(getattr(self, f"{inverter_name}_target_acc").text())
             self.app.on_set_acc(inverter_name, acc)
             log(f"{inverter_name} 가속시간 설정: {acc} s")
-            self.app.on_popup("info", "가속 시간 설정", f"{inverter_name} 가속 시간 설정: {acc} s")
 
             acc_label = self.findChild(QLabel, f"{inverter_name}_acc")
             if acc_label:
@@ -349,7 +345,6 @@ class FeederController(QWidget):
         except ValueError:
             txt = getattr(self, f"{inverter_name}_target_acc").text()
             log(f"잘못된 가속시간 값: {txt}")
-            self.app.on_popup("error", f"잘못된 가속 시간 값: {txt}", "가속 시간을 확인해 주세요.")
 
     def on_set_dec(self, inverter_name: str):
         """감속 시간 설정"""
@@ -357,7 +352,6 @@ class FeederController(QWidget):
             dec = float(getattr(self, f"{inverter_name}_target_dec").text())
             self.app.on_set_dec(inverter_name, dec)
             log(f"{inverter_name} 감속시간 설정: {dec} s")
-            self.app.on_popup("info", "감속 시간 설정", f"{inverter_name} 감속 시간 설정: {dec} s")
 
             dec_label = self.findChild(QLabel, f"{inverter_name}_dec")
             if dec_label:
@@ -365,7 +359,6 @@ class FeederController(QWidget):
         except ValueError:
             txt = getattr(self, f"{inverter_name}_target_dec").text()
             log(f"잘못된 감속시간 값: {txt}")
-            self.app.on_popup("error", f"잘못된 감속 시간 값: {txt}", "감속 시간을 확인해 주세요.")
 
     def on_feeder_start(self, inverter_name: str):
         """개별 컨베이어 운전"""
@@ -577,7 +570,7 @@ class FeederTab(QWidget):
             btn = QPushButton(text)
             btn.setObjectName("preset_btn")
             btn.setFixedHeight(60)
-            btn.clicked.connect(lambda checked, s=size, t=text: [self.on_set_size(s), self.app.on_popup("info", "배출물 사이즈 조절", f"{t} 선택")])
+            btn.clicked.connect(lambda checked, s=size: self.on_set_size(s))
             preset_layout.addWidget(btn)
 
         size_layout.addLayout(preset_layout)

@@ -1,4 +1,3 @@
-import json
 import pickle
 import sys
 import tempfile
@@ -33,6 +32,7 @@ from src.ui.page.monitoring_page import (
     MonitoringPage,
 )
 from test_classical_model_loading import build_payload
+from specim_model_fixtures import write_bundle
 
 
 class _ProbabilityOnlyModel:
@@ -404,32 +404,8 @@ class LumoInferenceSinglePassTests(unittest.TestCase):
             with model_path.open("wb") as handle:
                 pickle.dump(build_payload(input_kind="reflectance"), handle)
 
-            empty_hash = "0" * 64
-            file_ref = {"path": "unused", "sha256": empty_hash, "bytes": 0}
-            manifest = {
-                "schema_version": "spectral-runtime.model-bundle.v1",
-                "created_at_utc": "2026-08-19T00:00:00+00:00",
-                "bundle_id": "mismatched-input-kind",
-                "model": {"path": "model.pkl", "sha256": empty_hash, "bytes": 0},
-                "calibration": {
-                    side: {
-                        "kind": side,
-                        "path": side,
-                        "sha256": empty_hash,
-                        "manifest": dict(file_ref),
-                        "mean": dict(file_ref),
-                        "std": dict(file_ref),
-                    }
-                    for side in ("dark", "white")
-                },
-                "runtime_params": {},
-                "training_metadata": {"model_input_kind": "raw"},
-                "source": {},
-            }
-            (bundle / "model_bundle.json").write_text(
-                json.dumps(manifest),
-                encoding="utf-8",
-            )
+            # All files and hashes must be valid before checking the declared kind.
+            write_bundle(bundle, "raw", bands=3, width=2, model_path=model_path)
             config = {
                 "camera_connection_config": {
                     "hyperspectral": {
@@ -459,8 +435,8 @@ class LumoInferenceSinglePassTests(unittest.TestCase):
 
             dark_path = root / "dark.npy"
             white_path = root / "white.npy"
-            np.save(dark_path, np.zeros((2, 3), dtype=np.float32))
-            np.save(white_path, np.ones((2, 3), dtype=np.float32))
+            np.save(dark_path, np.zeros((3, 2), dtype=np.float32))
+            np.save(white_path, np.ones((3, 2), dtype=np.float32))
             config = {
                 "camera_connection_config": {
                     "hyperspectral": {
@@ -486,11 +462,11 @@ class LumoInferenceSinglePassTests(unittest.TestCase):
             self.assertEqual(runtime.calibration_context.input_kind, "reflectance")
             np.testing.assert_array_equal(
                 runtime.calibration_context.dark_reference,
-                np.zeros((2, 3), dtype=np.float32),
+                np.zeros((3, 2), dtype=np.float32),
             )
             np.testing.assert_array_equal(
                 runtime.calibration_context.white_reference,
-                np.ones((2, 3), dtype=np.float32),
+                np.ones((3, 2), dtype=np.float32),
             )
 
     def test_live_payload_uses_one_probability_pass(self):

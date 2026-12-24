@@ -37,16 +37,14 @@ class BatchAIManager:
     def __init__(
         self,
         num_cameras: int = 2,
-        confidence_threshold: float = 0.1,
+        confidence_threshold: float = 0.5,
         img_size: int = 640,
-        max_det: int = 50,
-        device_preference: str = "auto",
+        max_det: int = 50
     ):
         self.num_cameras = num_cameras
         self.confidence_threshold = confidence_threshold
         self.img_size = img_size
         self.max_det = max_det
-        self.device_preference = (device_preference or "auto").lower()
 
         # 카메라별 입력 큐 (프레임 저장)
         self.input_queues = {
@@ -62,7 +60,7 @@ class BatchAIManager:
         self.model = None
         self.device = None
         # self.CLASS_NAMES = ['PET', 'PS', 'PP', 'PE']
-        self.CLASS_NAMES = ['PLASTIC']
+        self.CLASS_NAMES = ['Plastic']
 
         self.running = False
         self.inference_thread = None
@@ -76,10 +74,7 @@ class BatchAIManager:
         """모델 초기화"""
         try:
             log("BatchAIManager 초기화")
-            self.model, self.device = load_yolov11(
-                model_path,
-                force_device=self.device_preference
-            )
+            self.model, self.device = load_yolov11(model_path)
 
             if self.model is None:
                 log("모델 로드 실패")
@@ -104,24 +99,6 @@ class BatchAIManager:
             log(f"BatchAIManager 초기화 실패: {e}")
             traceback.print_exc()
             return False
-
-    def _switch_to_cpu(self):
-        """CUDA 오류 발생 시 CPU 모드로 전환"""
-        if self.device == "cpu":
-            return
-
-        try:
-            self.device = "cpu"
-            if self.model is not None:
-                self.model.to("cpu")
-                self.model.overrides["device"] = "cpu"
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-            log("[WARNING] CUDA 추론 오류로 CPU 모드로 전환합니다.")
-        except Exception as e:
-            log(f"[ERROR] CPU 전환 실패: {e}")
 
     def start(self):
         """배치 추론 스레드 시작"""
@@ -263,7 +240,6 @@ class BatchAIManager:
                             conf=self.confidence_threshold,
                             imgsz=self.img_size,
                             verbose=False,
-                            device=self.device,
                             max_det=self.max_det,
                             persist=True,
                             tracker="bytetrack.yaml",
@@ -273,7 +249,7 @@ class BatchAIManager:
                         detected_objects = []
                         if results is not None and len(results) > 0:
                             detected_objects = self._parse_result(results[0])
-                        print(f" detected_objects : {detected_objects}")
+
                         # 큐에 넣기 (가득 차면 오래된 결과 버림)
                         if self.output_queues[cam_id].full():
                             try:
@@ -285,11 +261,6 @@ class BatchAIManager:
                         self.total_inferences += 1
 
                     except Exception as cam_e:
-                        err_msg = str(cam_e)
-                        if "CUDA" in err_msg.upper() and self.device != "cpu":
-                            log(f"[WARNING] 카메라 {cam_id} CUDA 오류 감지: {cam_e}")
-                            self._switch_to_cpu()
-                            continue
                         log(f"카메라 {cam_id} 추론 오류: {cam_e}")
 
                 self.batch_count += 1

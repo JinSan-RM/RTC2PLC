@@ -1,23 +1,17 @@
-"""
-src/AI/predict_AI.py
-"""
-import os
-import sys
-import time
-import traceback
-from dataclasses import dataclass
-from typing import Dict, List, Tuple, Optional
-
 import cv2
 import numpy as np
 import torch
-
-from src.utils.logger import log
-from src.utils.config_util import CAMERA_CONFIGS
+import time
+from dataclasses import dataclass
+from typing import Dict, List, Tuple, Optional
+import os
+import sys
 
 from .tracking.detection_box import ConveyorBoxZone, ConveyorBoxManager
 from .model_load import load_yolov11
 from .cam.basler_manager import BaslerCameraManager
+from src.utils.logger import log
+from src.utils.config_util import CAMERA_CONFIGS
 
 
 @dataclass
@@ -102,7 +96,7 @@ class PlasticSortingSystem:
 
 class AIPlasticDetectionSystem:
     """YOLOv11 기반 AI Hub 폐플라스틱 감지 시스템 (GPU 가속)"""
-    #tensorRT
+
     # CLASS_NAMES = ['PET', 'PS', 'PP', 'PE']
     # CLASS_COLORS = {
     #     'PET': (0, 165, 255),
@@ -110,7 +104,7 @@ class AIPlasticDetectionSystem:
     #     'PP': (0, 255, 0),
     #     'PS': (255, 0, 255)
     # }
-    CLASS_NAMES = ['PET']
+    CLASS_NAMES = ['PLASTIC']
     CLASS_COLORS = {
         'PLASTIC': (255, 255, 255)
     }
@@ -118,7 +112,7 @@ class AIPlasticDetectionSystem:
     def __init__(
         self,
         model_path: str = None,
-        confidence_threshold: float = 0.1,
+        confidence_threshold: float = 0.5,
         img_size: int = 640,
         airknife_callback=None,
         app=None,
@@ -126,8 +120,8 @@ class AIPlasticDetectionSystem:
     ):
         self.app = app
         self.camera_index = camera_index
-        self.model_path = sys.path[0] + "\\src\\AI\\model\\weights\\best_new.engine"
-        # self.model_path = sys.path[0] + "\\src\\AI\\model\\weights\\best.engine"
+        # self.model_path = sys.path[0] + "\\src\\AI\\model\\weights\\best.pt"
+        self.model_path = sys.path[0] + "\\src\\AI\\model\\weights\\best.engine"
         log(f"모델 경로: {self.model_path}")
         self.model, self.device = load_yolov11(self.model_path)
         if self.model is None:
@@ -148,7 +142,7 @@ class AIPlasticDetectionSystem:
 
         self.box_manager = self._create_box_manager()
 
-        self.inference_interval = 1
+        self.inference_interval = 2
         self.fps_counter = 0
         self.fps_start_time = time.time()
         self.current_fps = 0
@@ -159,9 +153,9 @@ class AIPlasticDetectionSystem:
         dummy_img = np.zeros((640, 640, 3), dtype=np.uint8)
 
         # TensorRT 변경 부분 ========
-        # for _ in range(3):
-        #     _ = self.model.predict(dummy_img, verbose=False, imgsz=self.img_size)
-        # log("워밍업 완료!")
+        for _ in range(3):
+            _ = self.model.predict(dummy_img, verbose=False, imgsz=self.img_size)
+        log("워밍업 완료!")
 
         # 모델 클래스명 가져오기
         if hasattr(self.model, 'names'):
@@ -178,8 +172,7 @@ class AIPlasticDetectionSystem:
                 y=box_cfg['y'],
                 width=box_cfg['width'],
                 height=box_cfg['height'],
-                target_classes=box_cfg['target_classes'],
-                plc_callback=self.airknife_callback
+                target_classes=box_cfg['target_classes']
             )
             boxes.append(box)
         log(f"카메라 {self.camera_index}: {len(boxes)}개 박스 생성")
@@ -189,30 +182,31 @@ class AIPlasticDetectionSystem:
         """YOLOv11을 사용한 객체 감지 + 추적 (GPU 가속)"""
         try:
             # YOLOv11 추론 + 추적
-            results = self.model.track(  # ← predict → track 변경!
-                source=frame,
-                conf=self.confidence_threshold,
-                imgsz=self.img_size,
-                device=self.device,
-                verbose=False,
-                half=True,  # FP16
-                max_det=1,
-                persist=True,  # ← 추적 ID 유지 (중요!)
-                tracker="bytetrack.yaml",  # 또는 "botsort.yaml"
-                agnostic_nms=True,
-                classes=[0, 1, 2, 3]
-            )
-            # # TensorRT 변경 부분
-            # results = self.model.track(
+            # results = self.model.track(  # ← predict → track 변경!
             #     source=frame,
             #     conf=self.confidence_threshold,
             #     imgsz=self.img_size,
+            #     device=self.device,
             #     verbose=False,
+            #     half=True,  # FP16
             #     max_det=50,
-            #     persist=True,
-            #     tracker="bytetrack.yaml",
-            #     agnostic_nms=True
+            #     persist=True,  # ← 추적 ID 유지 (중요!)
+            #     tracker="bytetrack.yaml",  # 또는 "botsort.yaml"
+            #     agnostic_nms=True,
+            #     classes=[0, 1, 2, 3]
             # )
+            # TensorRT 변경 부분
+            results = self.model.track(
+                source=frame,
+                conf=self.confidence_threshold,
+                imgsz=self.img_size,
+                verbose=False,
+                max_det=50,
+                persist=True,
+                tracker="bytetrack.yaml",
+                agnostic_nms=True
+            )
+
 
             detected_objects = []
 
@@ -280,9 +274,9 @@ class AIPlasticDetectionSystem:
             log(f"감지 오류: {e}")
             return []
 
+
     def draw_detections(self, frame: np.ndarray, detected_objects: List[DetectedObject]) -> np.ndarray:
         """감지 결과 그리기"""
-        #tensorRT
         # class_colors = {
         #     'PET': (0, 165, 255),
         #     'PE': (255, 0, 0),
@@ -376,7 +370,6 @@ class AIPlasticDetectionSystem:
 
                 else:
                     detected_objects = last_detected_objects
-                log("detected_objects", detected_objects)
 
                 # 박스안에 객체가 감지되어 객체의 중앙점이 박스 안에 들어오면, blow 동작 시키는것
                 if len(detected_objects) > 0:
@@ -389,10 +382,13 @@ class AIPlasticDetectionSystem:
                             self.send_airknife_signal(air_num=box.box_id, on_term=1000)
 
                     else:
+
                         for box in self.box_manager.boxes:
 
                             if box.is_active:
                                 self.send_airknife_signal(air_num=box.box_id, on_term=1000)
+
+
 
                 # 30프레임마다 정리
                 frame_count += 1
@@ -401,13 +397,16 @@ class AIPlasticDetectionSystem:
                 frame = self.box_manager.draw_all(frame)
                 frame = self.draw_detections(frame, detected_objects)
 
+
+
                 yield frame
 
         except KeyboardInterrupt:
             log("\n시스템 중단")
         except Exception as e:
             log(f"\n시스템 오류: {e}")
-            traceback.print_exc()
+            import traceback
+            traceback.log_exc()
         finally:
             if use_basler:
                 self.camera_manager.stop_grabbing()
@@ -427,23 +426,23 @@ class AIPlasticDetectionSystem:
         if torch.cuda.is_available():
             log(f"GPU 메모리 사용량: {torch.cuda.memory_allocated(0) / 1024**2:.2f} MB")
 
-
 if __name__ == "__main__":
     log("AI Hub 폐플라스틱 감지 시스템 v4.0 (YOLOv11 + GPU)")
 
-    model_path = sys.path[0] + "\\src\\AI\\model\\weights\\best_new.engine"
+    model_path = sys.path[0] + "\\model\\weights\\251012_yolov10_plastic_OD_model.pt"
 
     if not os.path.exists(model_path):
         log(f"\n❌ 모델 파일을 찾을 수 없습니다: {model_path}")
-        sys.exit(1)
+        exit(1)
 
     try:
         detector = AIPlasticDetectionSystem(
             model_path=model_path,
-            confidence_threshold=0.1,
-            img_size=320  # 더 빠르게: 640
+            confidence_threshold=0.5,
+            img_size=640  # 더 빠르게: 480 또는 320
         )
         detector.run()
     except Exception as e:
         log(f"\n오류: {e}")
-        traceback.print_exc()
+        import traceback
+        traceback.log_exc()

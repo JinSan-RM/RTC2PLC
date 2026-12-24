@@ -78,7 +78,7 @@ class LabelRecord:
     lighting_profile: str
     reference_id: str
     class_id: str | None = None
-    rois: list[RoiRect] = field(default_factory=list) 
+    rois: list[RoiRect] = field(default_factory=list)
     notes: str | None = None
     session_id: str | None = None
     source_session: str | None = None

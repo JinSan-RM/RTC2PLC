@@ -6,11 +6,9 @@ import json
 import os
 import threading
 import time
-import importlib
 from pathlib import Path
 from datetime import datetime, timedelta
 from itertools import cycle
-from dataclasses import dataclass
 
 import faulthandler
 import atexit
@@ -18,25 +16,24 @@ import atexit
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from PySide6.QtCore import QTimer, Signal, QObject
 from PySide6.QtGui import QFont, QFontDatabase
 
 from src.ui.main_window import MainWindow
-from src.function.comm_manager import CommManager, LineScanSimulator
-# from src.function.sharedmemory_manager import SharedMemoryManager
-# from src.function.modbus_manager import ModbusManager
-# from src.function.ethercat_manager import EtherCATManager
+from src.function import equipment
+from src.ui.equipment_dialog import EquipmentDialog
+from src.utils.equipment_mode import (
+    INTEGRATED, PLC, config_path, preferred_mode, save_json, save_preference, validate,
+)
 from src.utils.config_util import (
-    CONFIG_PATH, FEEDER_TIME_1, FEEDER_TIME_2, UI_PATH, LOG_PATH, SHM_NAME,
+    CONFIG_PATH, FEEDER_TIME_1, FEEDER_TIME_2, UI_PATH, LOG_PATH,
     PRCS_HTH_CHECK_TERM, MAX_PRCS_DEAD_COUNT,
     ProcessCheckVars,
-    USE_FEEDER_CAM, FEEDER_AIR_TERM,
-    DEFAULT_LUMO_MAC_ADDRESS,
+    FEEDER_AIR_DURATION,
     build_default_camera_connection_config,
 )
 from src.utils.logger import log
-# from src.ui.popup.alert import PopUp
 
 _LOG_FILE = None
 _LOG_PATH = ""
@@ -111,24 +108,25 @@ class UpdateHandler(FileSystemEventHandler):
             self.last_time = cur_time
 
 
-@dataclass
-class CommManangers:
-    comm_manager: CommManager = None
-    # modbus_manager: ModbusManager = None
-    # ethercat_manager: EtherCATManager = None
+class App:
+    """One UI and acquisition pipeline, with a process-scoped equipment selection."""
 
-class App():
-    """메인 앱 클래스"""
     is_reload = False
-    _use_linescan_simulator = False # 라인스캔 이미지/오버레이 확인용 시뮬레이터 사용 여부
-    _use_direct_control = False
+    _use_linescan_simulator = False
 
-    def __init__(self):
-        self.qt_app = QApplication(sys.argv)
-        self.config = {}
+    def __init__(self, equipment_mode, *, camera_only=False):
+        self.qt_app = QApplication.instance()
+        self.equipment_mode = validate(equipment_mode)
+        self.config_file = config_path(self.equipment_mode, CONFIG_PATH)
+        self.camera_only = camera_only and self.equipment_mode == INTEGRATED
+        self.managers = equipment.ControlManagers(self.equipment_mode)
+        if self.equipment_mode == PLC:
+            from src.AI.plc.AI_manager import BatchAIManager
+            from src.AI.plc.camera_thread import CameraThread
+            self.rgb_engine_type = BatchAIManager
+            self.rgb_thread_type = CameraThread
+        self._closed = False
         self._load_config()
-
-        # self.shm_data = SharedMemoryManager(mem_name=SHM_NAME).data
         self.prcs_vars = ProcessCheckVars(last_check_time=time.time())
 
         self.auto_mode = False
@@ -172,21 +170,11 @@ class App():
         self.ui = MainWindow(self)
         self.popup =  self.ui.popup # popup 연결
 
-        self.managers = CommManangers()
-        # _use_linescan_simulator == True 인 경우 라인 스캔 시뮬레이터를 사용하여 UI 화면 업데이트 확인 가능
-        if self._use_linescan_simulator:
-            self.managers.comm_manager = LineScanSimulator(self, width=640)
+        if self.camera_only:
+            self.ui.restrict_to_cameras()
+            log("[WARNING] 일체형 카메라 전용 · EtherCAT 및 Modbus 제어가 비활성화되었습니다.")
         else:
-            self.managers.comm_manager = CommManager(self)
-        self.managers.comm_manager.start()
-
-        if self._use_direct_control:
-            self.managers.modbus_manager = ModbusManager(self)
-            self.managers.modbus_manager.connect()
-
-            self.managers.ethercat_manager = EtherCATManager(self)
-            self.managers.ethercat_manager.connect()
-
+            self.managers.connect(self)
         self.update_timer = QTimer()
         self.update_timer.timeout.connect(self.on_periodic_update)
         self.update_timer.start(100)
@@ -202,13 +190,8 @@ class App():
         """주기적 업데이트"""
         self.ui.update_time()
 
-        # if not USE_FEEDER_CAM and self.monitoring_enabled:
-        #     # 피더 카메라 사용 안하는 경우 일정 시간마다 에어 분사
-        #     current_time = datetime.now()
-        #     if (current_time - self._feeder_air_time).total_seconds() > FEEDER_AIR_TERM:
-        #         # FEEDER_AIR_TERM 마다 피더 배출부에 에어 분사
-        #         self.blow_block()
-        #         self._feeder_air_time = current_time
+        if self.managers.ethercat_manager is not None:
+            self._check_sub_process()
 
     def _check_sub_process(self):
         # 정해진 시간마다 프로세스 생존 여부 체크
@@ -258,67 +241,60 @@ class App():
                     self.servo_move_to_position(i, float(info[0])*(10**3), float(info[1])*(10**3))
 
                 log(f"""
-                    [INFO] feeder output size level changed 
+                    [INFO] feeder output size level changed
                     {cur_size+1} to {self._current_size+1}
                     """)
 
                 self._feeder_output_time = current_time
 
-            #수정 & 추가
-            
-            # if (current_time - self._feeder_air_time).total_seconds() > self.FEEDER_AIR_TERM:
-            # FEEDER_AIR_TERM 마다 피더 배출부에 에어 분사
-            #    self.airknife_on(4, self.FEEDER_AIR_DURATION * 1000)
-            #    self._feeder_air_time = current_time
-            
             try:
                 # camera_manager는 MonitoringPage 인스턴스
                 if self.camera_manager:
                     # MonitoringPage.rgb_cameras는 CameraView 객체들의 리스트
                     if len(self.camera_manager.rgb_cameras) > 0:
-                    
+
                         # 첫 번째 RGB 카메라 (피더 카메라)
                         feeder_camera_view = self.camera_manager.rgb_cameras[0]
-                    
+
                         # CameraView 안의 camera_thread에 접근
                         if feeder_camera_view.camera_thread:
                             # feeder 막힘 감지
                             if feeder_camera_view.camera_thread.block_detector.is_blocked():
-                                self.airknife_on(4, self.FEEDER_AIR_DURATION * 1000)
+                                self.airknife_on(4, FEEDER_AIR_DURATION * 1000)
                                 #log("💨 에어나이프 발동발동 💨")
-        
+
             except Exception as e:
                 log(f"[ERROR] Feeder blockage detection failed: {e}")
-                
+
                 import traceback
                 traceback.print_exc()
-        
+
             time.sleep(0.033)
 
 # region PLC/hyperspectral
     def on_monitoring_start(self):
-        """모니터링 시작""" 
+        """모니터링 시작"""
         self.monitoring_enabled = True
         if self.managers.comm_manager is not None:
             self.managers.comm_manager.start_hypercam()
 
     def on_monitoring_stop(self):
-        """모니터링 종료""" 
+        """모니터링 종료"""
         if self.managers.comm_manager is not None:
             self.managers.comm_manager.stop_hypercam()
 
         self.monitoring_enabled = False
 
     def on_pixel_line_data(self, info):
-        """데이터를 UI로 전달 (메인 스레드에서 처리)""" 
+        """데이터를 UI로 전달 (메인 스레드에서 처리)"""
         self.ui.signals.hypercam_updated.emit(info)
 
     def on_obj_detected(self, info, classification):
-        """제품 감지""" 
+        """제품 감지"""
         self.ui.signals.obj_detected.emit(info, classification)
 
     def on_legend_info(self, legend_info_list):
-        """제품 범례 설정""" 
+        """제품 범례 설정"""
         self.ui.signals.legend_updated.emit(legend_info_list)
 
     def blow_block(self, air_num: int = 0):
@@ -352,7 +328,7 @@ class App():
     def on_set_freq(self, inverter_name: str, value: float):
         """
         인버터 주파수 설정
-        
+
         :param self: Description
         :param inverter_name: 인버터 이름
         :type inverter_name: str
@@ -366,13 +342,13 @@ class App():
     def on_set_acc(self, inverter_name: str, value: float):
         """
         인버터 가속 시간 설정
-        
+
         :param self: Description
         :param inverter_name: 인버터 이름
         :type inverter_name: str
         :param value: 가속 시간 값
-        :type value: float 
-        """ 
+        :type value: float
+        """
         log(f"Setting acceleration time for {inverter_name} to {value} sec")
         if self.managers.modbus_manager is not None:
             self.managers.modbus_manager.set_acc(inverter_name, value)
@@ -380,7 +356,7 @@ class App():
     def on_set_dec(self, inverter_name: str, value: float):
         """
         인버터 감속 시간 설정
-        
+
         :param self: Description
         :param inverter_name: 인버터 이름
         :type inverter_name: str
@@ -394,7 +370,7 @@ class App():
     def motor_start(self, inverter_name: str):
         """
         인버터 운전
-        
+
         :param self: Description
         :param inverter_name: 인버터 이름
         :type inverter_name: str
@@ -405,10 +381,10 @@ class App():
             self.managers.modbus_manager.motor_start(inverter_name)
             self.on_popup("info", "인버터 운전 시작", f"{inverter_name} 모터가 시작되었습니다.")
 
-    def motor_stop(self, inverter_name: str): 
+    def motor_stop(self, inverter_name: str):
         """
         인버터 정지
-        
+
         :param self: Description
         :param inverter_name: 인버터 이름
         :type inverter_name: str
@@ -422,7 +398,7 @@ class App():
     def inverter_custom_read(self, slave_id: int, addr: int):
         """
         해당 주소의 값 읽기
-        
+
         :param self: Description
         :param slave_id: 인버터 ID
         :type slave_id: int
@@ -435,7 +411,7 @@ class App():
     def inverter_custom_write(self, slave_id: int, addr: int, value: int):
         """
         해당 주소에 값 쓰기
-        
+
         :param self: Description
         :param slave_id: 인버터 ID
         :type slave_id: int
@@ -460,7 +436,7 @@ class App():
     def servo_on(self, servo_id: int):
         """
         서보 on
-        
+
         :param self: Description
         :param servo_id: 서보 ID
         :type servo_id: int
@@ -471,7 +447,7 @@ class App():
     def servo_off(self, servo_id: int):
         """
         서보 off
-        
+
         :param self: Description
         :param servo_id: 서보 ID
         :type servo_id: int
@@ -482,7 +458,7 @@ class App():
     def servo_reset(self, servo_id: int):
         """
         서보 알람 리셋
-        
+
         :param self: Description
         :param servo_id: 서보 ID
         :type servo_id: int
@@ -493,7 +469,7 @@ class App():
     def servo_stop(self, servo_id: int):
         """
         서보 정지
-        
+
         :param self: Description
         :param servo_id: 서보 ID
         :type servo_id: int
@@ -504,7 +480,7 @@ class App():
     def servo_homing(self, servo_id: int):
         """
         서보 원점 복귀
-        
+
         :param self: Description
         :param servo_id: 서보 ID
         :type servo_id: int
@@ -515,7 +491,7 @@ class App():
     def servo_move_to_position(self, servo_id: int, pos: float, v: float):
         """
         서보 위치 이동
-        
+
         :param self: Description
         :param servo_id: 서보 ID
         :type servo_id: int
@@ -530,7 +506,7 @@ class App():
     def servo_jog_move(self, servo_id: int, v: float):
         """
         서보 조그
-        
+
         :param self: Description
         :param servo_id: 서보 ID
         :type servo_id: int
@@ -543,7 +519,7 @@ class App():
     def servo_inch_move(self, servo_id: int, dist: float, v: float = 10000.0):
         """
         서보 인칭
-        
+
         :param self: Description
         :param servo_id: 서보 ID
         :type servo_id: int
@@ -560,7 +536,7 @@ class App():
     def on_update_input_status(self, total_input: int):
         """
         입력 모듈 상태 UI 업데이트
-        
+
         :param self: Description
         :param total_input: 입력 모듈 bit 값
         :type total_input: int
@@ -574,7 +550,7 @@ class App():
     def on_update_output_status(self, total_output: int):
         """
         출력 모듈 상태 UI 업데이트
-        
+
         :param self: Description
         :param total_output: 출력 모듈 bit 값
         :type total_output: int
@@ -588,7 +564,7 @@ class App():
     def airknife_on(self, air_num: int, on_term: int = 500):
         """
         에어나이프 켜기
-        
+
         :param self: Description
         :param air_num: 에어나이프 번호(1~3)
         :type air_num: int
@@ -612,6 +588,9 @@ class App():
 
     def auto_mode_run(self):
         """자동 모드 운전 시작"""
+        if self.camera_only or self.auto_run:
+            return
+        self._stop_event.clear()
         self.auto_run = True
 
         # 피더, 컨베이어 동작 함수
@@ -619,7 +598,7 @@ class App():
             self.managers.modbus_manager.on_automode_start()
 
         # 카메라 동작 함수
-        self.camera_manager.on_start_all()
+        self.ui.signals.automation_camera.emit(True)
 
         self._auto_thread = threading.Thread(target=self._auto_loop)
         self._auto_thread.start()
@@ -639,7 +618,7 @@ class App():
             self.managers.modbus_manager.on_automode_stop()
 
         # 카메라 멈춤 함수
-        self.camera_manager.on_stop_all()
+        self.ui.signals.automation_camera.emit(False)
 
         self.auto_run = False
 
@@ -678,12 +657,19 @@ class App():
 # endregion
 
     def on_auto_start(self):
-        self.auto_mode = True
-        self.auto_run = True
+        if self.equipment_mode == INTEGRATED:
+            self.set_auto_mode(True)
+            self.auto_mode_run()
+        else:
+            self.auto_mode = self.auto_run = True
         log("auto start")
 
     def on_auto_stop(self):
-        self.auto_run = False
+        if self.equipment_mode == INTEGRATED:
+            self.auto_mode_stop()
+            self.set_auto_mode(False)
+        else:
+            self.auto_run = False
         log("auto stop")
 
     def on_log(self, message: str, level: str = "info"):
@@ -692,7 +678,7 @@ class App():
     def on_on_log(self, message: str):
         self.on_log(message)
 
-    def on_popup(self, popup_type: str, title: str, message: str): 
+    def on_popup(self, popup_type: str, title: str, message: str):
         self.ui.signals.show_popup.emit(popup_type, title, message)
 
     def _build_default_config(self):
@@ -723,41 +709,32 @@ class App():
         }
 
     def _load_config(self):
-        try:
-            if os.path.exists(CONFIG_PATH):
-                with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
-                    self.config = json.load(f)
-
-                changed = self._merge_default_config(self.config, self._build_default_config())
-                changed = self._normalize_camera_connection_config(self.config) or changed
-                if changed:
-                    self._save_config()
-                log("[INFO] config loaded")
-                return
-        except FileNotFoundError as fnfe:
-            log(f"[ERROR] can't find config file: {fnfe}")
-        except json.JSONDecodeError as jde:
-            log(f"[ERROR] wrong json format: {jde}")
-        except Exception as e:
-            log(f"[ERROR] config file load failed: {e}")
-
-        self.config = self._build_default_config()
-        self._save_config()
+        defaults = self._build_default_config()
+        defaults["camera_connection_config"]["hyperspectral"].update(
+            connection_mode="spectral_runtime", camera_backend="gige",
+        )
+        source = self.config_file
+        if not source.exists() and self.equipment_mode == PLC:
+            # Read a previous split installation once. Never rewrite its settings.
+            source = Path(__file__).resolve().parent.parent / "AIO_system_PLC/src/utils/config.json"
+        self.config = json.loads(source.read_text(encoding="utf-8-sig")) if source.exists() else {}
+        if not isinstance(self.config, dict):
+            raise ValueError(f"장비 설정 파일 형식 오류 · {source}")
+        self._merge_default_config(self.config, defaults)
+        self._normalize_camera_connection_config(self.config)
+        self.config["equipment_mode"] = self.equipment_mode
+        hyper = self.config["camera_connection_config"]["hyperspectral"]
+        if self.equipment_mode == INTEGRATED and hyper.get("connection_mode") != "spectral_runtime":
+            # The direct controller has no Breeze/PLC socket.
+            hyper.update(connection_mode="spectral_runtime", camera_backend="gige")
 
     def _save_config(self):
         try:
-            dir_name = os.path.dirname(CONFIG_PATH)
-            if dir_name and not os.path.exists(dir_name):
-                os.makedirs(dir_name)
-
-            with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4)
-
-            log("[INFO] config saved")
-        except IOError as ioe:
-            log(f"[ERROR] config file io error: {ioe}")
-        except Exception as e:
-            log(f"[ERROR] config file save failed: {e}")
+            save_json(self.config_file, self.config)
+            return True
+        except (OSError, TypeError, ValueError) as exc:
+            log(f"[ERROR] config file save failed: {exc}")
+            return False
 
     def _merge_default_config(self, dst, defaults):
         changed = False
@@ -792,10 +769,6 @@ class App():
             hyper_config["lumo"] = lumo_config
             changed = True
 
-        if lumo_config.get("mac_address") != DEFAULT_LUMO_MAC_ADDRESS:
-            lumo_config["mac_address"] = DEFAULT_LUMO_MAC_ADDRESS
-            changed = True
-
         interface_name = str(lumo_config.get("interface_name") or "").strip()
         if "\ufffd" in interface_name or interface_name.count("?") >= 2:
             lumo_config["interface_name"] = ""
@@ -812,49 +785,8 @@ class App():
             self.air_index_iter = None
 
     def reload_ui(self, module_name: str):
-        """UI 리로드"""
-        # if module_name is None:
-        #     return
-
-        # log("UI reload start")
-
-        # self.is_reload = True
-
-        # self.update_timer.stop()
-        # self.update_timer.timeout.disconnect()
-
-        # if self.camera_manager:
-        #     self.camera_manager.on_stop_all()
-
-        # if self.ui:
-        #     self.ui.close()
-        #     self.ui.deleteLater()
-        #     self.ui = None
-
-        # to_delete = [
-        #     name for name in sys.modules \
-        #         if name.startswith("src") and not name.startswith("src.utils.logger")
-        # ]
-        # for name in to_delete:
-        #     del sys.modules[name]
-        #     log(f"cache cleared: {name}")
-
-        # # 상위 모듈들 리로드
-        # ui_module = importlib.import_module("src.ui.main_window")
-        # importlib.import_module("src.utils.config_util")
-
-        # self.ui: MainWindow = ui_module.MainWindow(self)
-
-        # self.update_timer.timeout.connect(self.on_periodic_update)
-        # self.update_timer.start(100)
-
-        # self.ui.show()
-        # self.ui.activateWindow()
-
-        # self.is_reload = False
-
-        # log("UI reload end")
-        log("PLC 제어 버전의 UI reload 기능은 추후 추가")
+        # Do not recreate controllers while a stream or an automation loop is active.
+        log(f"[INFO] {module_name} 변경은 다음 실행 때 적용됩니다.")
 
     def run(self):
         """애플리케이션 실행"""
@@ -862,54 +794,64 @@ class App():
         return self.qt_app.exec()
 
     def quit(self):
-        """애플리케이션 종료"""
-        camera_manager = self.camera_manager
-        if camera_manager is not None and hasattr(camera_manager, "shutdown"):
-            try:
-                camera_manager.shutdown()
-            except Exception as e:
-                log(f"[WARNING] camera manager shutdown failed: {e}")
-
-        self._save_config()
-
-        if self.managers.comm_manager is not None:
-            self.managers.comm_manager.quit()
-            self.managers.comm_manager.join(timeout=5)
-            if self.managers.comm_manager.is_alive():
-                log("comm manager thread did not terminate properly")
-        
-        # if self.managers.modbus_manager is not None:
-        #     self.managers.modbus_manager.disconnect()
-        
-        # if self.managers.ethercat_manager is not None:
-        #     self.managers.ethercat_manager.disconnect()
-
+        if self._closed:
+            return
+        self._closed = True
         self.update_timer.stop()
-        if hasattr(self, "shm_data"):
-            del self.shm_data
+        self._stop_event.set()
+        try:
+            if self._auto_thread is not None:
+                self._auto_thread.join(timeout=5)
+            self.camera_manager.shutdown()
+        finally:
+            self.managers.close(self)
+            self._save_config()
 
 
-if __name__ == '__main__':
-    # 시스템 레벨의 에러 발생 시 파일에 로그 남김
-    enable_crash_handler()
+def main():
+    qt = QApplication.instance() or QApplication(sys.argv)
+    qt.setApplicationName("WITHWE AIO")
+    dialog = EquipmentDialog(preferred_mode())
+    if dialog.exec() != QDialog.Accepted:
+        return 0
+    mode = dialog.choice.currentData()
+    try:
+        enable_crash_handler()
+        camera_only = False
+        if mode == INTEGRATED:
+            try:
+                equipment.direct_driver_types()
+            except ImportError as exc:
+                log(f"[ERROR] 일체형 드라이버 로드 실패 · {exc}")
+                choice = QMessageBox.question(
+                    None, "일체형 장비 제어 불가",
+                    "일체형 드라이버를 불러오지 못했습니다. pysoem, Npcap과 Modbus 설치를 확인하세요.\n"
+                    f"{exc}\n\nEtherCAT과 Modbus 제어를 끄고 카메라와 추론만 사용하시겠습니까?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if choice != QMessageBox.Yes:
+                    return 0
+                camera_only = True
+        save_preference(mode)
+        application = App(mode, camera_only=camera_only)
+    except Exception as exc:
+        log(f"[ERROR] AIO startup failed: {exc}")
+        QMessageBox.critical(None, "AIO 시작 실패", str(exc))
+        return 1
 
-    app = App()
-
-    # 파일 갱신 체크 및 리로드
     sig = ReloadSignal()
-    sig.triggered.connect(app.reload_ui)
-
-    handler = UpdateHandler(sig)
+    sig.triggered.connect(application.reload_ui)
     observer = Observer()
-    observer.schedule(
-        handler,
-        path=str(Path(__file__).parent.absolute()), recursive=True
-    )
-    observer.start()
+    try:
+        observer.schedule(UpdateHandler(sig), path=str(Path(__file__).parent.absolute()), recursive=True)
+        observer.start()
+        return application.run()
+    finally:
+        if observer.is_alive():
+            observer.stop()
+            observer.join()
+        application.quit()
 
-    exit_code = app.run()
 
-    observer.stop()
-    observer.join()
-
-    sys.exit(exit_code)
+if __name__ == "__main__":
+    sys.exit(main())

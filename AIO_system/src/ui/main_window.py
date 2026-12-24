@@ -4,7 +4,7 @@ UI 메인
 from dataclasses import dataclass
 
 from PySide6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,  
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QStackedWidget, QPushButton, QLabel, QFrame, QTabBar, QLayout
 )
 from PySide6.QtCore import Qt, QObject, QDateTime, QTimer, Signal
@@ -16,7 +16,7 @@ from src.ui.page.setting_page import SettingsPage
 from src.ui.page.logs_page import LogsPage
 from src.utils.config_util import UI_PATH
 from src.utils.logger import Logger, log
-from .popup.alert import PopUp 
+from .popup.alert import PopUp
 
 # import inspect
 # import platform
@@ -54,6 +54,7 @@ class UpdateSignals(QObject):
     obj_detected = Signal(object, str)
     legend_updated = Signal(object)
     show_popup = Signal(str, str, str)
+    automation_camera = Signal(bool)
 
 
 class MainWindow(QMainWindow):
@@ -82,6 +83,7 @@ class MainWindow(QMainWindow):
         self.signals.input_updated.connect(self.pages.logs_page.io_tab.update_input_status)
         self.signals.output_updated.connect(self.pages.logs_page.io_tab.update_output_status)
         self.signals.show_popup.connect(self.popup.show_message)
+        self.signals.automation_camera.connect(self._set_automation_camera)
 
         Logger.set_callback(self.add_log_to_ui)
         # 시간 업데이트 타이머
@@ -93,7 +95,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("위드위 플라스틱 선별 시스템")
         self.setGeometry(0, 0, 1920, 1080)
         # self.setFixedSize(1920, 1080)
-        self.setMinimumSize(1280, 720)
+        # Leave room for the Windows title bar and taskbar on 1280 × 720 displays.
+        self.setMinimumSize(1264, 640)
         self.showMaximized()
 
         # 중앙 위젯
@@ -160,7 +163,10 @@ class MainWindow(QMainWindow):
         main_title.setObjectName("header_title")
         layout.addWidget(main_title)
 
-        app_ver = QLabel("ver 0.1")
+        from src.utils.equipment_mode import LABELS, PLC
+        mode = LABELS[getattr(self.app, "equipment_mode", PLC)]
+        app_ver = self.version_label = QLabel(f"ver 0.1    |    {mode}")
+        self.setWindowTitle(f"위드위 플라스틱 선별 시스템 · {mode}")
         app_ver.setObjectName("app_version")
         layout.addWidget(app_ver)
 
@@ -317,6 +323,28 @@ class MainWindow(QMainWindow):
 
         parent_layout.addLayout(main_layout)
 
+    def restrict_to_cameras(self):
+        self.setWindowTitle(self.windowTitle() + " · 카메라 전용")
+        self.version_label.setText("일체형 · 카메라 전용 (장비 제어 꺼짐)")
+        self.version_label.setStyleSheet("color: #FFCA68; font-size: 15px;")
+        tabs = self.children_widget.main_tab
+        tabs.setCurrentIndex(1)
+        tabs.setTabEnabled(0, False)
+        settings = self.pages.settings_page
+        for i in range(settings.pages.indexOf(settings.camera_tab)):
+            settings.btn_group.button(i).setEnabled(False)
+            settings.pages.widget(i).setEnabled(False)
+
+    def _set_automation_camera(self, start):
+        # EtherCAT may request a camera change from its I/O thread.
+        page = self.pages.monitoring_page
+        if page._lumo_shutting_down:
+            return
+        if start:
+            page.on_start_all()
+        else:
+            page.on_stop_all()
+
     def change_page(self, index):
         """상단 탭 페이지 전환"""
         self.children_widget.side_stack.setCurrentIndex(index)
@@ -329,8 +357,10 @@ class MainWindow(QMainWindow):
             case 1:
                 self.children_widget.contents_title.setText("실시간 모니터링")
             case 2:
-                self.pages.settings_page.btn_group.button(0).setChecked(True)
-                self.pages.settings_page.show_page(0)
+                settings = self.pages.settings_page
+                tab = settings.pages.indexOf(settings.camera_tab) if getattr(self.app, "camera_only", False) else 0
+                settings.btn_group.button(tab).setChecked(True)
+                settings.show_page(tab)
             case 3:
                 self.pages.logs_page.btn_group.button(0).setChecked(True)
                 self.pages.logs_page.show_page(0)
@@ -354,9 +384,9 @@ class MainWindow(QMainWindow):
     def emergency_stop(self):
         """긴급 정지"""
         log("긴급정지")
-        self.update_status("긴급정지", "red")
+        self.update_status("정지 확인 필요", "red")
         self.app.emergency_stop()
-        self.app.on_popup("warning", "긴급 정지", "⚠️긴급 정지 되었습니다.⚠️")
+        self.app.on_popup("warning", "긴급 정지", "화면의 긴급 정지 버튼에는 장비 정지 명령이 연결되어 있지 않습니다. 장비의 비상 정지 상태를 확인하세요.")
 
     def closeEvent(self, a0):
         """UI 닫는 이벤트 발생 시 호출됨"""
@@ -364,6 +394,7 @@ class MainWindow(QMainWindow):
             # 리로드 시 앱 종료 방지
             return
 
+        Logger.set_callback(None)
         self.signals.log_updated.disconnect()
         self.signals.servo_updated.disconnect()
         self.signals.inverter_updated.disconnect()
@@ -509,10 +540,9 @@ class MainWindow(QMainWindow):
         )
 
     def add_log_to_ui(self, log_msg, level):
-        """UI에 로그 추가"""
-        if hasattr(self, 'logs_page'):
-            # self.pages.logs_page.add_log(log_msg)
-            self.signals.log_updated.emit(log_msg, level)
+        # Logger can be called on camera and PLC threads. Only the UI slot
+        # connected to this signal may touch the log widget.
+        self.signals.log_updated.emit(log_msg, level)
 
 # if __name__ == "__main__":
 #     import sys

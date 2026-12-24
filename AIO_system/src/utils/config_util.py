@@ -49,6 +49,7 @@ GUIDELINE_X = 405
 # 피더 배출구 막힘 해소
 USE_FEEDER_CAM = False
 BLOCK_DETECTION_TIME = 5 # 피더 배출구 막힘 감지 시간(초)
+FEEDER_AIR_DURATION = 1
 FEEDER_AIR_TERM = 15 # 15초마다 피더 배출부에 에어를 쏴서 막힘을 제거
 
 # 플라스틱 분류와 PLC 주소 맵핑
@@ -68,7 +69,7 @@ FEEDER_AIR_TERM = 15 # 15초마다 피더 배출부에 에어를 쏴서 막힘�
     0x91: 대형#2-1
     0x92: 대형#3-1
     0x93: 미사용
-    
+
     0x94: 소형#1-1
     0x95: 소형#2-1
     0x96: 소형#3-1
@@ -273,7 +274,7 @@ SCALE_FACTOR = (ENCODER_RESOLUTION / BALL_SCREW_LEAD) * UNIT_RATIO
 def get_servo_unmodified_value(value: float) -> int:
     """
     서보로 전달할 값
-    
+
     :param value: 앱 내에서 사용하는 값(μm 단위)
     :type value: float
     :return: 서보가 사용하는 값(펄스 단위)
@@ -284,7 +285,7 @@ def get_servo_unmodified_value(value: float) -> int:
 def get_servo_modified_value(value: int | float) -> float:
     """
     UI에 출력할 값
-    
+
     :param value: 서보가 사용하는 값(펄스 단위)
     :type value: int | float
     :return: 앱 내에서 사용하는 값(μm 단위)
@@ -307,7 +308,7 @@ class StatusMask(IntEnum):
 def check_mask(s, m) -> bool:
     """
     STATUS_MASK와 비교하여 현재 서보 드라이브 상태 체크
-    
+
     :param s: 대상 비트
     :param m: 비교할 비트 마스크
     """
@@ -414,7 +415,7 @@ SHM_DTYPE = np.dtype([
 def sync_shared_memory(dst, raw_src):
     """
     PDO 데이터를 공유 메모리에 쓰기
-    
+
     :param dst: 복사할 메모리
     :param raw_src: 원본 데이터
     """
@@ -433,11 +434,11 @@ class ProcessCheckVars:
 def calculate_shape_metrics(border, size_event=False):
     """
     Calculate width, height, center position and size category from border coords.
-    
+
     Args:
         border (list): List of [x, y] coordinate pairs defining the shape boundary.
         size_event (bool): If True, classify size into small/medium/large.
-    
+
     Returns:
         dict: {
             "width": ...,
@@ -479,7 +480,7 @@ def calculate_shape_metrics(border, size_event=False):
 def classify_object_size(center_x):
     """
     객체의 중심점 X 좌표로 대형/소형 구분
-    
+
     center_x가 가이드라인 기준:
     - 왼쪽에 있으면 → 대형
     - 오른쪽에 있으면 → 소형
@@ -497,16 +498,9 @@ def classify_object_size(center_x):
         return "small"
 
 def calc_delay(y_position):
-    """제품이 비전 룸을 벗어날 때까지의 딜레이 계산"""
-    remain_px = LENGTH_PIXEL - y_position   # 객체 중심이 끝점 지나기까지 남은 거리(px)
-    # if remain_px < 0:
-    #     return 0
-
-    remain_cm = remain_px / PX_CM_RATIO     # cm 단위로 변환
-    delay = remain_cm / CONVEYOR_SPEED      # 딜레이 초 단위로 구함
-    print(delay)
-    # return delay
+    """Fixed delay for the existing split Breeze path. Direct streams use SpectralSession."""
     return 0.6
+
 
 def convert_ticks_to_datetime(ticks):
     """주어진 ticks를 datetime으로 변환"""
@@ -539,6 +533,71 @@ class DetectBoxInfo:
     y2: int
 
 CAMERA_CONFIGS = {
+    0: {  # 카메라 1
+        'camera_ip': '192.168.1.100',
+        'roi':{
+            'x': 500,
+            'y': 0,
+            'width': 500,
+            'height': 1920
+        },
+        'boxes': [
+            {
+                'box_id': 1,
+                'x': 50,
+                'y': 300,
+                'width': 350,
+                'height': 400,
+                # 'target_classes': ['PP', 'PET', 'PE', 'BOTTLE_PET'],
+                'target_classes': ['PE'],
+                'airknife_id': 1
+            },
+            # {
+            #     'box_id': 2,
+            #     'x': 300,
+            #     'y': 200,
+            #     'width': 150,
+            #     'height': 200,
+            #     'target_classes': ['PP', 'PS'],
+            #     'airknife_id': 2
+            # }
+        ]
+    },
+    1: {  # 카메라 2
+        'camera_ip': '192.168.1.101',
+        'roi':{
+            'x': 500,
+            'y': 0,
+            'width': 500,
+            'height': 1080
+        },
+        'boxes': [
+            {
+                'box_id': 2,
+                'x': 50,
+                'y': 750,
+                'width': 400,
+                'height': 330,
+                # 'target_classes': ['PE'],
+                'target_classes': ['PP', 'PS', 'PET', 'PE', 'BOTTLE_PET'],
+                'airknife_id': 3
+            },
+            {
+                'box_id': 3,
+                'x': 30,
+                'y': 70,
+                'width': 400,
+                'height': 430,
+                'target_classes': ['PP', 'PS', 'PET', 'PE', 'BOTTLE_PET'],
+                # 'target_classes': ['PP', 'PE', 'BOTTLE_PET'],
+                'airknife_id': 2
+            }
+        ]
+    }
+}
+
+
+PLC_CAMERA_CONFIGS = {
     0: {  # 카메라 1
         'camera_ip': '192.168.1.210',
         'type': 'line',
@@ -656,6 +715,8 @@ def build_default_camera_connection_config():
         "hyperspectral": {
             "enabled": True,
             "connection_mode": "breeze",
+            "camera_model": "fx17e",
+            "camera_backend": "sdk",
             "host": HOST,
             "command_port": COMMAND_PORT,
             "event_port": EVENT_PORT,
@@ -698,6 +759,7 @@ def build_default_camera_connection_config():
                 "model_path": DEFAULT_SPECTRAL_MODEL_PATH,
                 "model_source": "model_file",
                 "model_input_kind": "raw",
+                "plc_profiles": {},
                 "reference_required": False,
                 "reference_paths": {},
                 "use_bundle_runtime_params": False,
@@ -734,7 +796,7 @@ def clear_layout(layout):
                 widget.deleteLater()
             else:
                 clear_layout(item.layout())
-        
+
         shiboken6.delete(layout)
 
 

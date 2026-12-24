@@ -206,4 +206,3 @@ def _mean(values: Iterable[float]) -> float:
     if not rows:
         return 0.0
     return sum(rows) / float(len(rows))
-

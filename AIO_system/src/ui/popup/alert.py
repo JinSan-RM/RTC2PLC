@@ -1,5 +1,5 @@
 from PySide6.QtWidgets import (
-    QDialog, QLabel, QPushButton, 
+    QDialog, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QGraphicsDropShadowEffect
 )
 from PySide6.QtCore import Qt
@@ -87,7 +87,7 @@ class CustomPopup(QDialog):
         if self.parent():
             p = self.parent().geometry()
             self.move(p.center().x() - self.width()//2, p.center().y() - self.height()//2)
-    
+
 
 class PopUp:
     def __init__(self, main_window):
@@ -95,12 +95,12 @@ class PopUp:
 
     def show_message(self, popup_type: str, title: str, message: str):
         popup = CustomPopup(self.main_window, title, message, popup_type)
-        
+
         if popup_type == "info":
             popup.show()
-        else: 
+        else:
             popup.exec()
-    
+
     # def info(self, message, title="알림"):
     #     self.show_message("info", title, message)
 

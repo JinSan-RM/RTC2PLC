@@ -123,32 +123,7 @@ class SpectrumPreprocessor:
 
     def _apply_base_transforms(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         n_bands = X.shape[1]
-        contract_mode = str(self.config.band_contract_mode or "edge_trim").strip().lower()
-        if contract_mode == "edge_trim":
-            low = max(0, int(self.config.edge_bands_low))
-            high = max(0, int(self.config.edge_bands_high))
-            if low + high >= n_bands:
-                raise ValueError(
-                    f"edge band trimming is too aggressive: low={low}, high={high}, n_bands={n_bands}"
-                )
-            band_indices = np.arange(low, n_bands - high, dtype=np.int64)
-        elif contract_mode == "auto_from_reference_qc":
-            first = self.config.valid_band_first
-            last = self.config.valid_band_last
-            if first is None or last is None:
-                raise ValueError(
-                    "auto_from_reference_qc requires valid_band_first and valid_band_last"
-                )
-            first = int(first)
-            last = int(last)
-            if first < 0 or last < first or last >= n_bands:
-                raise ValueError(
-                    "invalid auto_from_reference_qc band range: "
-                    f"first={first}, last={last}, n_bands={n_bands}"
-                )
-            band_indices = np.arange(first, last + 1, dtype=np.int64)
-        else:
-            raise ValueError(f"Unsupported band contract mode: {contract_mode}")
+        band_indices = self._base_band_indices(n_bands)
         X_out = X[:, band_indices].astype(np.float32, copy=False)
 
         if self.config.use_savgol:
@@ -161,6 +136,29 @@ class SpectrumPreprocessor:
         if self.config.use_snv:
             X_out = self._apply_snv(X_out)
         return X_out, band_indices
+
+    def _base_band_indices(self, n_bands: int) -> np.ndarray:
+        if self.config.valid_band_first is not None or self.config.valid_band_last is not None:
+            first = 0 if self.config.valid_band_first is None else int(self.config.valid_band_first)
+            last = (
+                n_bands - 1
+                if self.config.valid_band_last is None
+                else int(self.config.valid_band_last)
+            )
+            if first < 0 or last < 0 or first > last or last >= n_bands:
+                raise ValueError(
+                    "valid band range is outside input bands: "
+                    f"first={first}, last={last}, n_bands={n_bands}"
+                )
+            return np.arange(first, last + 1, dtype=np.int64)
+
+        low = max(0, int(self.config.edge_bands_low))
+        high = max(0, int(self.config.edge_bands_high))
+        if low + high >= n_bands:
+            raise ValueError(
+                f"edge band trimming is too aggressive: low={low}, high={high}, n_bands={n_bands}"
+            )
+        return np.arange(low, n_bands - high, dtype=np.int64)
 
     def _apply_savgol(self, X: np.ndarray) -> np.ndarray:
         n_bands = X.shape[1]

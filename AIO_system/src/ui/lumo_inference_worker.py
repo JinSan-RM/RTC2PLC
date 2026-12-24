@@ -163,7 +163,7 @@ class LumoInferenceWorker(QThread):
                 self._latencies.append(latency)
                 self._completed += 1
                 if (
-                    not self._stop_requested.is_set()
+                    (not self._stop_requested.is_set() or self._drain)
                     and window.session_id not in self._overrun_sessions
                 ):
                     self.result_ready.emit(result)

@@ -13,7 +13,7 @@ from collections import defaultdict
 import cv2
 import numpy as np
 
-from src.AI.AI_manager import DetectedObject
+from src.AI.plc.AI_manager import DetectedObject
 from src.utils.config_util import DetectBoxInfo, BLOCK_DETECTION_TIME
 # from src.utils.logger import log
 

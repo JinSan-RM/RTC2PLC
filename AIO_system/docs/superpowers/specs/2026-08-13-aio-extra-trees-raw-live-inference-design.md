@@ -1,7 +1,7 @@
 # AIO Extra Trees RAW Live Inference Design
 
-**Date:** 2026-08-13  
-**Status:** Approved for implementation  
+**Date:** 2026-08-13
+**Status:** Approved for implementation
 **Scope:** Run the newest Extra Trees RAW model from the AIO application's existing `추론 스트리밍` control and verify the visible FX17e inference display.
 
 ## 1. Objective
@@ -185,4 +185,3 @@ This would no longer use the user's selected Extra Trees model and could change 
 ### Continue on scikit-learn 1.5.2 despite the warning
 
 Cross-version pickle loading is explicitly warning as potentially invalid. A visible result would not establish trustworthy inference. Rejected in favor of matching the artifact's 1.8.0 environment.
-

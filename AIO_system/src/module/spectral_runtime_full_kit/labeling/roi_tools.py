@@ -224,7 +224,7 @@ def _filter_points_by_distance(
     min_distance_sq = float(min_distance_px) * float(min_distance_px)
     for raw_x, raw_y in points:
         point = (int(raw_x), int(raw_y))
-        
+
         if last_point is None:
             filtered.append(point)
             last_point = point
@@ -268,4 +268,3 @@ def smooth_freehand_points(
 
     smoothed = _moving_average_points(filtered, window_radius=window_radius)
     return smoothed if len(smoothed) >= 3 else list(points)
-

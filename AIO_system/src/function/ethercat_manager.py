@@ -329,14 +329,18 @@ class EtherCATManager:
     def disconnect(self):
         """이더캣 종료"""
         self.stop_event.set()
-        if hasattr(self, 'process_thread') and self.thread.is_alive():
+        if self.thread is not None and self.thread.is_alive():
             log("[INFO] process thread to terminate...")
             self.thread.join(timeout=5)
             if self.thread.is_alive():
                 log("[WARNING] process_thread did not terminate properly")
 
-        self.process.stop()
-        self.process.join(timeout=5)
+        if self.thread is None or not self.thread.is_alive():
+            self.servo_manager.close()
+            self.io_manager.close()
+        if self.process is not None and self.process.pid is not None:
+            self.process.stop()
+            self.process.join(timeout=5)
 
     def _process_loop(self):
         try:

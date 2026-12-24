@@ -76,10 +76,12 @@ class ModbusManager:
         log("Modbus disconnect start")
         try:
             self.stop_event.set()
-            self.process_thread.join(timeout=5)
-            if self.process_thread.is_alive():
-                log("comm manager thread did not terminate properly")
-            self.client.close()
+            if self.process_thread is not None and self.process_thread.is_alive():
+                self.process_thread.join(timeout=5)
+                if self.process_thread.is_alive():
+                    log("comm manager thread did not terminate properly")
+            if self.client is not None:
+                self.client.close()
             self.client = None
             log("Modbus disconnect completed")
         except Exception as e:

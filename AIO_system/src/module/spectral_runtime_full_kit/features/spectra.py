@@ -31,7 +31,7 @@ def compute_roi_mean_spectrum(data: np.ndarray, roi: RoiRect, mask: np.ndarray |
     patch = np.asarray(array[y0:y1, x0:x1, :], dtype=np.float32)
     if patch.size == 0:
         raise ValueError("ROI patch is empty.")
-    
+
     # If mask is provided, extract only masked pixels
     if mask is not None:
         mask_patch = np.asarray(mask[y0:y1, x0:x1], dtype=bool)
@@ -40,7 +40,7 @@ def compute_roi_mean_spectrum(data: np.ndarray, roi: RoiRect, mask: np.ndarray |
         # Average only pixels where mask is True
         masked_patch = patch[mask_patch, :]
         return np.mean(masked_patch, axis=0)
-    
+
     return np.mean(patch, axis=(0, 1))
 
 

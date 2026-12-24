@@ -170,4 +170,3 @@ def _to_float(value: Any, default: float) -> float:
         return float(value)
     except Exception:  # noqa: BLE001
         return float(default)
-

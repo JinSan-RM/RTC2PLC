@@ -1,4 +1,3 @@
-import json
 import os
 import pickle
 import sys
@@ -24,11 +23,15 @@ from models.plsda import PlsdaConfig
 from models.preprocess import FeatureConfig
 from src.ui.page.settings.camera_tab import CameraTab
 from test_classical_model_loading import build_payload
+from specim_model_fixtures import write_bundle
 
 
 class FakeApp:
     def __init__(self):
-        self.config = {}
+        # The fixture estimator expects three spectral bands, two spatial columns.
+        self.config = {"camera_connection_config": {"hyperspectral": {
+            "camera": {"band_count": 3, "spatial_width": 2, "rgb_bands": [0, 1, 2]},
+        }}}
         self.popups = []
         self.save_count = 0
 
@@ -55,8 +58,8 @@ class CameraModelInputDetectionTests(unittest.TestCase):
             white_path = root / "white" / "mean.npy"
             dark_path.parent.mkdir()
             white_path.parent.mkdir()
-            np.save(dark_path, np.zeros((2, 3), dtype=np.float32))
-            np.save(white_path, np.ones((2, 3), dtype=np.float32))
+            np.save(dark_path, np.zeros((3, 2), dtype=np.float32))
+            np.save(white_path, np.ones((3, 2), dtype=np.float32))
 
             app = FakeApp()
             tab = CameraTab(app)
@@ -87,8 +90,8 @@ class CameraModelInputDetectionTests(unittest.TestCase):
             white_path = root / "white" / "mean.npy"
             dark_path.parent.mkdir()
             white_path.parent.mkdir()
-            np.save(dark_path, np.zeros((2, 3), dtype=np.float32))
-            np.save(white_path, np.ones((2, 3), dtype=np.float32))
+            np.save(dark_path, np.zeros((3, 2), dtype=np.float32))
+            np.save(white_path, np.ones((3, 2), dtype=np.float32))
 
             app = FakeApp()
             tab = CameraTab(app)
@@ -114,24 +117,9 @@ class CameraModelInputDetectionTests(unittest.TestCase):
             with model_path.open("wb") as handle:
                 pickle.dump(build_payload(input_kind="reflectance"), handle)
 
-            dark_path = bundle / "calibration" / "dark.npy"
-            white_path = bundle / "calibration" / "white.npy"
-            dark_path.parent.mkdir()
-            np.save(dark_path, np.zeros((2, 3), dtype=np.float32))
-            np.save(white_path, np.ones((2, 3), dtype=np.float32))
-            manifest = {
-                "bundle_id": "reflectance-test",
-                "model": {"path": "model.pkl"},
-                "training_metadata": {"model_input_kind": "reflectance"},
-                "calibration": {
-                    "dark": {"mean": {"path": "calibration/dark.npy"}},
-                    "white": {"mean": {"path": "calibration/white.npy"}},
-                },
-            }
-            (bundle / "model_bundle.json").write_text(
-                json.dumps(manifest),
-                encoding="utf-8",
-            )
+            write_bundle(bundle, "reflectance", bands=3, width=2, model_path=model_path)
+            dark_path = bundle / "dark" / "mean.npy"
+            white_path = bundle / "white" / "mean.npy"
 
             app = FakeApp()
             tab = CameraTab(app)
@@ -157,24 +145,7 @@ class CameraModelInputDetectionTests(unittest.TestCase):
             with model_path.open("wb") as handle:
                 pickle.dump(build_payload(input_kind="reflectance"), handle)
 
-            dark_path = bundle / "calibration" / "dark.npy"
-            white_path = bundle / "calibration" / "white.npy"
-            dark_path.parent.mkdir()
-            np.save(dark_path, np.zeros((2, 3), dtype=np.float32))
-            np.save(white_path, np.ones((2, 3), dtype=np.float32))
-            manifest = {
-                "bundle_id": "mismatched-input-kind",
-                "model": {"path": "model.pkl"},
-                "training_metadata": {"model_input_kind": "raw"},
-                "calibration": {
-                    "dark": {"mean": {"path": "calibration/dark.npy"}},
-                    "white": {"mean": {"path": "calibration/white.npy"}},
-                },
-            }
-            (bundle / "model_bundle.json").write_text(
-                json.dumps(manifest),
-                encoding="utf-8",
-            )
+            write_bundle(bundle, "raw", bands=3, width=2, model_path=model_path)
 
             app = FakeApp()
             tab = CameraTab(app)
